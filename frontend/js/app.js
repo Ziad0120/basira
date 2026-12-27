@@ -198,36 +198,7 @@ window.app = {
         }
     },
 
-    /* ================= PUTER: EYES ONLY (RAW VISUAL FACTS) ================= */
-    extractPuterText(ai) {
-        if (!ai) return '';
-        if (typeof ai === 'string') return ai.trim();
-        if (typeof ai.text === 'string') return ai.text.trim();
-
-        const content = ai?.message?.content;
-        if (typeof content === 'string') return content.trim();
-        if (Array.isArray(content)) {
-            return content
-                .map(part => (typeof part === 'string' ? part : part?.text || ''))
-                .join(' ')
-                .trim();
-        }
-        return '';
-    },
-
-    async extractImageFacts(imageData) {
-        const ai = await puter.ai.chat(
-            `صف ما تراه في الصورة كبيانات خام فقط في سطرين قصيرين:
-- الأشياء الرئيسية ومكانها واتجاهها
-- الألوان الأساسية وأي نص واضح
-- أي خطر فعلي واضح فقط (إن وُجد)
-ممنوع النصائح أو المقدمات أو التخمين أو ذكر الانعكاسات أو الإضاءة أو عبارة لا توجد مخاطر.`,
-            imageData
-        );
-        return this.extractPuterText(ai);
-    },
-
-    /* ================= CAMERA -> PUTER (EYES) -> GROQ (BRAIN) ================= */
+    /* ================= CAMERA -> BACKEND /vision -> GROQ (NO PUTER) ================= */
     async captureAndDescribe(userQuestion, sessionId, historyBefore = []) {
         if (!ui.video) return;
 
@@ -261,61 +232,66 @@ window.app = {
                     resolve();
                 };
             });
-            await new Promise(r => setTimeout(r, 700));
+            await new Promise(r => setTimeout(r, 600));
 
             if (sessionId !== this.voiceSessionId) {
                 this.stopCamera();
                 return;
             }
 
+            const srcW = ui.video.videoWidth || 640;
+            const srcH = ui.video.videoHeight || 480;
+            const maxDim = 1024;
+            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+
             const canvas = document.createElement('canvas');
-            canvas.width = ui.video.videoWidth || 640;
-            canvas.height = ui.video.videoHeight || 480;
+            canvas.width = Math.round(srcW * scale);
+            canvas.height = Math.round(srcH * scale);
             canvas.getContext('2d').drawImage(ui.video, 0, 0, canvas.width, canvas.height);
 
             this.stopCamera();
 
-            const imageData = canvas.toDataURL('image/jpeg', 0.8);
+            const imageData = canvas.toDataURL('image/jpeg', 0.75);
 
             this.playLocalAudio('/uploads/thinking.mp3');
 
-            // 1. Puter يقرأ الصورة كبيانات خام فقط
-            const rawDescription = await this.extractImageFacts(imageData);
-            if (sessionId !== this.voiceSessionId) return;
-
-            if (!rawDescription) {
-                this.stopLocalAudio();
-                await this.speak('لم أتمكن من تحليل الصورة، حاول مرة أخرى.', sessionId);
-                if (sessionId === this.voiceSessionId) {
-                    this.setVoiceState('idle');
-                    this.restartTimer = setTimeout(() => this.startRecording(), 600);
-                }
-                return;
-            }
-
-            lastVisionContext = rawDescription;
-
-            // 2. Groq هو اللي بيفكر ويصيغ الرد المختصر للكفيف
             this.blindAbortController = new AbortController();
-            const chatRes = await fetch('/chat', {
+            const visionRes = await fetch('/vision', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 signal: this.blindAbortController.signal,
                 body: JSON.stringify({
-                    message: `تم فتح الكاميرا والتقاط الصورة الآن بنجاح. صف المشهد للمستخدم باختصار بناءً على بيانات الكاميرا المرفقة. طلب المستخدم: ${userQuestion || 'إيش موجود قدامي؟'}`,
+                    imageData,
+                    message: userQuestion || 'إيش موجود قدامي باختصار؟',
                     history: historyBefore,
-                    visionContext: lastVisionContext,
                     mode: 'blind'
                 })
             });
 
             if (sessionId !== this.voiceSessionId) return;
 
-            const chatData = await chatRes.json();
-            const reply = chatData.reply || 'لم أستطع تحليل المشهد.';
-
-            this.append(reply, 'bot');
+            const visionData = await visionRes.json().catch(() => ({}));
             this.stopLocalAudio();
+
+            if (!visionRes.ok || !visionData.ok || !visionData.reply) {
+                console.error('Vision API Error:', visionData.error || visionRes.status);
+                const errMsg = 'تعذّر تحليل الصورة حالياً من السيرفر.';
+                this.append(errMsg, 'bot');
+                await this.speak(errMsg, sessionId);
+                if (sessionId === this.voiceSessionId) {
+                    this.setVoiceState('idle');
+                    this.restartTimer = setTimeout(() => {
+                        if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
+                            this.startRecording();
+                        }
+                    }, 800);
+                }
+                return;
+            }
+
+            const reply = visionData.reply;
+            lastVisionContext = reply;
+            this.append(reply, 'bot');
 
             await this.playLocalAudio('/uploads/speaking.mp3');
             if (sessionId !== this.voiceSessionId) return;
@@ -428,6 +404,7 @@ window.app = {
         this.currentMode = 'vision';
 
         this.stopAllAudio();
+        this.scrollToBottom();
     },
 
     async initBlind() {
@@ -489,7 +466,7 @@ window.app = {
         this.currentMode = null;
     },
 
-    /* ================= CHAT (ALL THINKING THROUGH GROQ) ================= */
+    /* ================= CHAT & IMAGES (100% BACKEND GROQ) ================= */
     async handleSend() {
         const text = ui.input.value.trim();
         if ((!text && !selectedFile) || this.isSending) return;
@@ -504,9 +481,7 @@ window.app = {
         const historyBefore = [...this.chatHistory];
 
         try {
-            let finalMessage = text;
-
-            /* ===== 1. IMAGE FILE (PUTER EYES -> GROQ BRAIN) ===== */
+            /* ===== 1. IMAGE FILE (BACKEND /vision -> GROQ) ===== */
             if (selectedFile && selectedFile.type.startsWith('image/')) {
                 const base64 = await this.fileToBase64(selectedFile);
                 if (text) this.append(text, 'user');
@@ -514,99 +489,62 @@ window.app = {
                 this.clearFile();
                 this.showTyping();
 
-                const rawDescription = await this.extractImageFacts(base64);
-                if (!rawDescription) {
-                    this.hideTyping();
-                    this.append('❌ لم أتمكن من قراءة الصورة، حاول مرة أخرى.', 'bot');
+                this.abortController = new AbortController();
+                const visionRes = await fetch('/vision', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: this.abortController.signal,
+                    body: JSON.stringify({
+                        imageData: base64,
+                        message: text || 'إيش موجود في الصورة باختصار؟',
+                        history: historyBefore,
+                        mode: activeMode
+                    })
+                });
+
+                const visionData = await visionRes.json().catch(() => ({}));
+                this.hideTyping();
+
+                if (!visionRes.ok || !visionData.ok) {
+                    this.append(`❌ ${visionData.error || 'تعذّر تحليل الصورة من السيرفر.'}`, 'bot');
                     return;
                 }
 
-                lastVisionContext = rawDescription;
-                finalMessage = `تم تحليل الصورة المرفقة بنجاح. أجب باختصار على طلب المستخدم: ${text || 'إيش موجود في الصورة؟'}`;
+                const reply = visionData.reply || 'لم أستطع وصف الصورة.';
+                lastVisionContext = reply;
+                this.append(reply, 'bot');
+
+                if (activeMode === 'blind') {
+                    await this.speak(reply);
+                }
+                return;
             }
+
             /* ===== 2. DOCUMENT / TEXT FILE (BACKEND /upload-file) ===== */
-            else if (selectedFile) {
+            let finalMessage = text;
+            if (selectedFile) {
                 const fileToUpload = selectedFile;
                 this.clearFile();
 
                 this.append(
-                    text ? `📎 ${fileToUpload.name}\n${text}` : `📎 تحليل الملف: ${fileToUpload.name}`,
-                    'user'
-                );
-                this.showTyping();
-
-                const formData = new FormData();
-                formData.append('file', fileToUpload);
-
-                const uploadRes = await fetch('/upload-file', {
-                    method: 'POST',
-                    body: formData
-                });
-                const uploadData = await uploadRes.json();
-
-                if (!uploadData.ok) {
-                    this.hideTyping();
-                    this.append(`❌ ${uploadData.error || 'فشل قراءة الملف'}`, 'bot');
+                    text ? `📎 ${fileToUpload.name}\n${text}` : `📎 تحليل الملف: ${fileToUpload.name}`, 'user' ); this.showTyping();  const formData = new FormData(); formData.append('file', fileToUpload);  const uploadRes = await fetch('/upload-file', { method: 'POST', body: formData }); const uploadData = await uploadRes.json();  if (!uploadData.ok) { this.hideTyping(); this.append(`❌ ${uploadData.error || 'فشل قراءة الملف'}`, 'bot');
                     return;
                 }
 
-                finalMessage = `${text || 'لخّص هذا الملف باختصار:'}\n\nمحتوى الملف (${fileToUpload.name}):\n${uploadData.content}`;
-            }
-            /* ===== 3. PLAIN TEXT ===== */
-            else {
-                this.append(text, 'user');
-                this.showTyping();
-            }
-
-            this.abortController = new AbortController();
-
-            const res = await fetch('/chat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                signal: this.abortController.signal,
-                body: JSON.stringify({
-                    message: finalMessage,
-                    history: historyBefore,
-                    visionContext: lastVisionContext || null,
-                    mode: activeMode
-                })
-            });
-
-            const data = await res.json();
-            const reply = data.reply || data.error || '❌ حدث خطأ غير متوقع.';
-
-            this.hideTyping();
-            this.append(reply, 'bot');
-
-            if (activeMode === 'blind') {
-                await this.speak(reply);
-            }
-        } catch (err) {
-            this.hideTyping();
-            if (err.name === 'AbortError') {
-                this.append('⏹️ تم إيقاف الرد.', 'bot', false);
-            } else {
-                this.append('❌ تعذّر الاتصال بالسيرفر: ' + err.message, 'bot', false);
-            }
-        } finally {
-            this.isSending = false;
-            this.abortController = null;
-            this.updateSendButton(false);
-        }
-    },
-
-    /* ================= APPEND ================= */
-    append(text, role, save = true) {
-        const empty = ui.chatBody.querySelector('.empty-chat-placeholder');
-        if (empty) empty.remove();
-
-        const div = document.createElement('div');
-        div.className = `msg ${role}-msg`;
+                finalMessage = `${text \vert{}\vert{} 'لخّص هذا الملف باختصار:'}\n\nمحتوى الملف (${fileToUpload.name}):\n${uploadData.content}`; } else { this.append(text, 'user'); this.showTyping(); }  /* ===== 3. TEXT CHAT (BACKEND /chat -> GROQ) ===== */ this.abortController = new AbortController();  const res = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: this.abortController.signal, body: JSON.stringify({ message: finalMessage, history: historyBefore, visionContext: lastVisionContext \vert{}\vert{} null, mode: activeMode }) });  const data = await res.json(); const reply = data.reply \vert{}\vert{} data.error \vert{}\vert{} '❌ حدث خطأ غير متوقع.';  this.hideTyping(); this.append(reply, 'bot');  if (activeMode === 'blind') { await this.speak(reply); } } catch (err) { this.hideTyping(); if (err.name === 'AbortError') { this.append('⏹️ تم إيقاف الرد.', 'bot', false); } else { this.append('❌ تعذّر الاتصال بالسيرفر: ' + err.message, 'bot', false); } } finally { this.isSending = false; this.abortController = null; this.updateSendButton(false); } },  /* ================= SCROLL & APPEND ================= */ scrollToBottom() { if (!ui.chatBody) return; requestAnimationFrame(() => { ui.chatBody.scrollTop = ui.chatBody.scrollHeight; }); },  append(text, role, save = true) { const empty = ui.chatBody.querySelector('.empty-chat-placeholder'); if (empty) empty.remove();  const div = document.createElement('div'); div.className = `msg ${role}-msg`;
+        div.setAttribute('dir', 'auto');
 
         const isImage = typeof text === 'string' && text.startsWith('data:image');
 
         if (isImage) {
-            div.innerHTML = `<img src="${text}" alt="صورة مرفقة" style="max-width:100%;border-radius:12px;">`;
+            const img = document.createElement('img');
+            img.src = text;
+            img.alt = 'صورة مرفقة';
+            img.style.maxWidth = '100%';
+            img.style.borderRadius = '12px';
+            img.style.display = 'block';
+            img.onload = () => this.scrollToBottom();
+            div.appendChild(img);
         } else {
             const safeText = String(text)
                 .replace(/&/g, '&amp;')
@@ -618,7 +556,7 @@ window.app = {
         }
 
         ui.chatBody.appendChild(div);
-        ui.chatBody.scrollTop = ui.chatBody.scrollHeight;
+        this.scrollToBottom();
 
         if (!save || isImage) return;
 
@@ -751,7 +689,7 @@ window.app = {
         div.className = 'msg bot-msg typing';
         div.innerHTML = '<span></span><span></span><span></span>';
         ui.chatBody.appendChild(div);
-        ui.chatBody.scrollTop = ui.chatBody.scrollHeight;
+        this.scrollToBottom();
     },
 
     hideTyping() {
@@ -1195,6 +1133,7 @@ window.app = {
         } else {
             ui.chatBody.innerHTML = '';
             this.chatHistory.forEach(m => this.append(m.content, m.role, false));
+            this.scrollToBottom();
         }
 
         this.renderChatList();
