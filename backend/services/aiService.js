@@ -11,11 +11,11 @@ const deepgram = createClient(process.env.DEEPGRAM_API_KEY);
 /* =======================================================
    MEMORY OPTIMIZATION + TOKEN PROTECTION
 ======================================================= */
-function optimizeHistory(history = []) {
+function optimizeHistory(history = [], maxItems = 12) {
     if (!Array.isArray(history)) return [];
     return history
         .filter(msg => msg && msg.content)
-        .slice(-12)
+        .slice(-maxItems)
         .map(msg => ({
             role: msg.role === 'user' ? 'user' : 'assistant',
             content: String(msg.content).slice(0, 1500)
@@ -59,9 +59,9 @@ async function transcribeAudio(filePath) {
 }
 
 /* =======================================================
-   CHAT ENGINE - GROQ WITH VISION CONTEXT SUPPORT
+   CHAT ENGINE - GROQ (CONCISE FOR SIGHTED & ULTRA-SHORT FOR BLIND)
 ======================================================= */
-async function getChatResponse(message, history = [], visionContext = null) {
+async function getChatResponse(message, history = [], visionContext = null, mode = 'vision') {
     try {
         if (!process.env.GROQ_API_KEY) {
             console.error('❌ Missing GROQ_API_KEY in environment variables.');
@@ -71,19 +71,34 @@ async function getChatResponse(message, history = [], visionContext = null) {
         const safeMessage = String(message || '').trim().slice(0, 4000);
         if (!safeMessage) return 'يرجى كتابة رسالة أو سؤال.';
 
-        const systemPrompt = `
-أنت مساعد ذكي عربي باسم "بصيرة".
-قدم ردوداً واضحة، دقيقة، ومختصرة بقدر الإمكان ما لم يُطلب منك التفصيل.
-إذا وُجد وصف لصورة سابقة أو محتوى ملف مرفق فاستخدمه للإجابة بدقة.
+        const isBlind = mode === 'blind';
+
+        const systemPrompt = isBlind
+            ? `
+أنت "بصيرة"، مساعد صوتي ذكي للمكفوفين.
+قواعد صارمة جداً:
+- ردك سيُقرأ بالصوت، فاجعله مختصراً جداً: جملة أو جملتين فقط (حوالي 15 إلى 35 كلمة كحد أقصى)، إلا إذا طلب المستخدم صراحةً التفصيل.
+- ادخل في الإجابة مباشرة بدون مقدمات أو حشو أو "بالطبع" أو أسئلة ختامية طويلة.
+- ممنوع تماماً الجداول، القوائم النقطية، العناوين، النجوم (*)، الرموز، أو الإيموجي.
+- إذا وُجدت بيانات خام لصورة أو كاميرا، قل أهم شيء فقط (الشيء الرئيسي، مكانه/اتجاهه، وأي خطر حقيقي إن وُجد فقط — لا تذكر الانعكاسات أو تفاصيل تافهة أو عبارة "لا تظهر مخاطر").
+- إذا سُئلت عن معلومات أحدث من معرفتك أو قدراتك، أجب في جملتين مباشرتين فقط.
+`.trim()
+            : `
+أنت "بصيرة"، مساعد ذكي عربي.
+قواعد صارمة:
+- كن مختصراً ومباشراً: أجب في فقرة قصيرة أو 3 إلى 4 نقاط قصيرة كحد أقصى، إلا إذا طلب المستخدم شرحاً مفصلاً أو جدولاً أو كوداً.
+- ممنوع الحشو والمقدمات الطويلة والخواتيم المكررة والجداول غير المطلوبة.
+- إذا سُئلت عن أحداث أحدث من معرفتك، وضّح ذلك في جملة واحدة مباشرة وقدّم بديلاً مختصراً جداً.
+- عند وجود بيانات خام لصورة أو ملف، أجب على سؤال المستخدم مباشرة وباختصار.
 `.trim();
 
-        const optimizedHistory = optimizeHistory(history);
+        const optimizedHistory = optimizeHistory(history, isBlind ? 8 : 12);
         const messages = [{ role: 'system', content: systemPrompt }];
 
         if (visionContext) {
             messages.push({
                 role: 'system',
-                content: `وصف صورة سابقة:\n${String(visionContext).slice(0, 2000)}`
+                content: `بيانات خام مستخرجة من الكاميرا أو الصورة (لخّصها وفكّر بناءً عليها بدون نسخها حرفياً أو كتابة مقال):\n${String(visionContext).slice(0, 1500)}`
             });
         }
 
@@ -97,7 +112,7 @@ async function getChatResponse(message, history = [], visionContext = null) {
         const completion = await groq.chat.completions.create({
             model: process.env.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b',
             messages,
-            temperature: 0.7,
+            temperature: isBlind ? 0.4 : 0.5,
             max_tokens: 2048
         });
 
@@ -116,7 +131,7 @@ async function getChatResponse(message, history = [], visionContext = null) {
 ======================================================= */
 function cleanTextForTTS(text) {
     return String(text || '')
-        .replace(/[#*_~`>]/g, '')
+        .replace(/[#*_~`>|]/g, '')
         .replace(/^\s*[-–—•]+\s+/gm, '')
         .replace(/\p{Extended_Pictographic}/gu, '')
         .replace(/\s+/g, ' ')
