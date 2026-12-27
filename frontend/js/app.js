@@ -53,6 +53,7 @@ window.app = {
     chatHistory: [],
     currentMode: null,
     isSending: false,
+    _isGateAnimating: false,
     audioPlayer: new Audio(),
     localAudio: null,
     cameraStream: null,
@@ -92,6 +93,26 @@ window.app = {
         this.updateSendButton(false);
         this.renderChatList();
         this.playWelcome();
+    },
+
+    /* ================= ARABIC TEXT NORMALIZATION & CAMERA MATCH ================= */
+    normalizeArabic(text) {
+        return String(text || '')
+            .toLowerCase()
+            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+            .replace(/[أإآٱ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .trim();
+    },
+
+    isCameraCommand(text) {
+        const norm = this.normalizeArabic(text).replace(/[.,!?؟،]/g, ' ');
+        return (
+            /(كاميرا|كاميره|كميرا|كميره|كمره|الكام|كاميرات)/.test(norm) ||
+            /(?:^|\s)(صور|صورلي|صوري|التقط|لقطه)(?:\s|$)/.test(norm) ||
+            /(شوف|وش|ايش|ايه|ماذا|اوصف|وصف|اشرح|اقرا).*(قدامي|امامي|حولي|المكان|المشهد|الورقه|النص|الكتاب)/.test(norm)
+        );
     },
 
     /* ================= VOICE STATE ================= */
@@ -179,15 +200,19 @@ window.app = {
 
     /* ================= PUTER: EYES ONLY (RAW VISUAL FACTS) ================= */
     extractPuterText(ai) {
+        if (!ai) return '';
+        if (typeof ai === 'string') return ai.trim();
+        if (typeof ai.text === 'string') return ai.text.trim();
+
         const content = ai?.message?.content;
-        if (typeof content === 'string') return content;
+        if (typeof content === 'string') return content.trim();
         if (Array.isArray(content)) {
             return content
                 .map(part => (typeof part === 'string' ? part : part?.text || ''))
                 .join(' ')
                 .trim();
         }
-        return typeof ai === 'string' ? ai : '';
+        return '';
     },
 
     async extractImageFacts(imageData) {
@@ -209,9 +234,14 @@ window.app = {
         try {
             this.setVoiceState('thinking');
 
-            const stream = await navigator.mediaDevices.getUserMedia({
-                video: { facingMode: 'environment' }
-            });
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: { ideal: 'environment' } }
+                });
+            } catch {
+                stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            }
 
             if (sessionId !== this.voiceSessionId) {
                 stream.getTracks().forEach(t => t.stop());
@@ -221,16 +251,17 @@ window.app = {
             this.cameraStream = stream;
             ui.video.classList.remove('hidden');
             ui.video.srcObject = stream;
+            await ui.video.play().catch(() => {});
 
             await new Promise(resolve => {
-                if (ui.video.readyState >= 2) return resolve();
-                const timer = setTimeout(resolve, 1500);
+                if (ui.video.readyState >= 2 && ui.video.videoWidth > 0) return resolve();
+                const timer = setTimeout(resolve, 1800);
                 ui.video.onloadedmetadata = () => {
                     clearTimeout(timer);
                     resolve();
                 };
             });
-            await new Promise(r => setTimeout(r, 600));
+            await new Promise(r => setTimeout(r, 700));
 
             if (sessionId !== this.voiceSessionId) {
                 this.stopCamera();
@@ -240,7 +271,7 @@ window.app = {
             const canvas = document.createElement('canvas');
             canvas.width = ui.video.videoWidth || 640;
             canvas.height = ui.video.videoHeight || 480;
-            canvas.getContext('2d').drawImage(ui.video, 0, 0);
+            canvas.getContext('2d').drawImage(ui.video, 0, 0, canvas.width, canvas.height);
 
             this.stopCamera();
 
@@ -252,7 +283,17 @@ window.app = {
             const rawDescription = await this.extractImageFacts(imageData);
             if (sessionId !== this.voiceSessionId) return;
 
-            lastVisionContext = rawDescription || null;
+            if (!rawDescription) {
+                this.stopLocalAudio();
+                await this.speak('لم أتمكن من تحليل الصورة، حاول مرة أخرى.', sessionId);
+                if (sessionId === this.voiceSessionId) {
+                    this.setVoiceState('idle');
+                    this.restartTimer = setTimeout(() => this.startRecording(), 600);
+                }
+                return;
+            }
+
+            lastVisionContext = rawDescription;
 
             // 2. Groq هو اللي بيفكر ويصيغ الرد المختصر للكفيف
             this.blindAbortController = new AbortController();
@@ -261,7 +302,7 @@ window.app = {
                 headers: { 'Content-Type': 'application/json' },
                 signal: this.blindAbortController.signal,
                 body: JSON.stringify({
-                    message: userQuestion || 'إيش موجود قدامي؟',
+                    message: `تم فتح الكاميرا والتقاط الصورة الآن بنجاح. صف المشهد للمستخدم باختصار بناءً على بيانات الكاميرا المرفقة. طلب المستخدم: ${userQuestion || 'إيش موجود قدامي؟'}`,
                     history: historyBefore,
                     visionContext: lastVisionContext,
                     mode: 'blind'
@@ -292,21 +333,31 @@ window.app = {
             this.stopCamera();
             if (err.name === 'AbortError' || sessionId !== this.voiceSessionId) return;
 
-            console.error(err);
-            await this.speak('لم أتمكن من فتح الكاميرا أو وصف المشهد.', sessionId);
+            console.error('Camera Error:', err);
+            this.stopLocalAudio();
+            await this.speak('لم أتمكن من فتح الكاميرا، تأكد من إعطاء صلاحية الكاميرا.', sessionId);
             if (sessionId === this.voiceSessionId) {
                 this.setVoiceState('idle');
+                this.restartTimer = setTimeout(() => {
+                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
+                        this.startRecording();
+                    }
+                }, 800);
             }
         }
     },
 
-    /* ================= NAVIGATION ================= */
+    /* ================= NAVIGATION (ORIGINAL SMOOTH ANIMATION) ================= */
     showVisionOptionsAnimated() {
+        if (this._isGateAnimating) return;
+
         if (localStorage.getItem('basira_gate_seen')) {
             ui.gate.classList.add('hidden');
             ui.vision.classList.remove('hidden');
             return;
         }
+
+        this._isGateAnimating = true;
 
         const vision = document.querySelector('.vision-side');
         const blind = document.querySelector('.blind-side');
@@ -322,9 +373,12 @@ window.app = {
         blind.classList.add('hide-side');
         vision.classList.add('expand-x');
 
-        setTimeout(() => visionContent.classList.add('center-screen'), 100);
+        setTimeout(() => {
+            visionContent.classList.add('center-screen');
+        }, 100);
 
         let details;
+
         setTimeout(() => {
             visionContent.classList.add('move-up');
 
@@ -334,10 +388,13 @@ window.app = {
                 <h3>منظومة بصيرة الذكية</h3>
                 <p>تكنولوجيا متقدمة لتحويل المشاهد البصرية إلى بيانات منطقية.</p>
             `;
+
             ui.gate.appendChild(details);
 
-            setTimeout(() => details.classList.add('show'), 100);
-        }, 1200);
+            setTimeout(() => {
+                details.classList.add('show');
+            }, 100);
+        }, 1400);
 
         setTimeout(() => {
             ui.gate.classList.add('collapse-up');
@@ -348,14 +405,17 @@ window.app = {
 
                 vision.classList.remove('expand-x');
                 blind.classList.remove('hide-side');
+
                 visionContent.classList.remove('center-screen', 'move-up');
                 blindContent.style.opacity = '1';
 
                 if (details) details.remove();
                 ui.gate.classList.remove('collapse-up');
+
                 localStorage.setItem('basira_gate_seen', '1');
-            }, 900);
-        }, 4200);
+                this._isGateAnimating = false;
+            }, 1000);
+        }, 6500);
     },
 
     initVision(mode) {
@@ -371,6 +431,7 @@ window.app = {
     },
 
     async initBlind() {
+        if (this._isGateAnimating) return;
         this.interruptVoice();
 
         ui.gate.classList.add('hidden');
@@ -409,6 +470,21 @@ window.app = {
         ui.vision.classList.add('hidden');
         ui.gate.classList.remove('hidden');
 
+        const vision = document.querySelector('.vision-side');
+        const blind = document.querySelector('.blind-side');
+        const visionContent = vision?.querySelector('.content-box');
+        const blindContent = blind?.querySelector('.content-box');
+
+        vision?.classList.remove('expand-x');
+        blind?.classList.remove('hide-side');
+        visionContent?.classList.remove('center-screen', 'move-up');
+        if (blindContent) blindContent.style.opacity = '1';
+
+        const details = document.querySelector('.details-text');
+        if (details) details.remove();
+        ui.gate.classList.remove('collapse-up');
+
+        this._isGateAnimating = false;
         voiceState = 'idle';
         this.currentMode = null;
     },
@@ -439,8 +515,14 @@ window.app = {
                 this.showTyping();
 
                 const rawDescription = await this.extractImageFacts(base64);
-                lastVisionContext = rawDescription || null;
-                finalMessage = text || 'إيش موجود في الصورة باختصار؟';
+                if (!rawDescription) {
+                    this.hideTyping();
+                    this.append('❌ لم أتمكن من قراءة الصورة، حاول مرة أخرى.', 'bot');
+                    return;
+                }
+
+                lastVisionContext = rawDescription;
+                finalMessage = `تم تحليل الصورة المرفقة بنجاح. أجب باختصار على طلب المستخدم: ${text || 'إيش موجود في الصورة؟'}`;
             }
             /* ===== 2. DOCUMENT / TEXT FILE (BACKEND /upload-file) ===== */
             else if (selectedFile) {
@@ -833,8 +915,8 @@ window.app = {
                 const historyBefore = [...this.chatHistory];
                 this.append(userText, 'user');
 
-                const lower = userText.toLowerCase();
-                if (/افتح.*كاميرا|شغل.*كاميرا|افتحلي.*كاميرا|صوّر|صورلي|شوف.*قدامي|وش.*قدامي|إيش.*قدامي|ايش.*قدامي|تشوف.*في الكاميرا|تشوف.*بالكاميرا/.test(lower)) {
+                /* ================= CAMERA COMMAND ================= */
+                if (this.isCameraCommand(userText)) {
                     await this.captureAndDescribe(userText, sessionId, historyBefore);
                     return;
                 }
