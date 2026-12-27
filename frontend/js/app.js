@@ -55,6 +55,8 @@ window.app = {
     isSending: false,
     audioPlayer: new Audio(),
     abortController: null,
+    speakController: null,
+    ttsCancelled: false,
 
     /* ================= INIT ================= */
     init() {
@@ -72,6 +74,10 @@ window.app = {
         const savedMode = localStorage.getItem('basira_vision_mode');
         if (savedMode) {
             document.body.classList.add(savedMode);
+        }
+
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.getVoices();
         }
 
         this.bindEvents();
@@ -92,6 +98,18 @@ window.app = {
             speaking: '🔊 جاري النطق...'
         };
         ui.blindStatus.textContent = map[state] || '';
+    },
+
+    extractPuterText(ai) {
+        const content = ai?.message?.content;
+        if (typeof content === 'string') return content;
+        if (Array.isArray(content)) {
+            return content
+                .map(part => (typeof part === 'string' ? part : part?.text || ''))
+                .join(' ')
+                .trim();
+        }
+        return typeof ai === 'string' ? ai : '';
     },
 
     /* ================= CAMERA FUNCTION ================= */
@@ -127,7 +145,7 @@ window.app = {
                 imageData
             );
 
-            const reply = ai?.message?.content || String(ai || 'لم أتمكن من وصف المشهد.');
+            const reply = this.extractPuterText(ai) || 'لم أتمكن من وصف المشهد.';
             lastVisionContext = reply;
 
             this.append(reply, 'bot');
@@ -209,11 +227,12 @@ window.app = {
         ui.chat.classList.remove('hidden');
         this.currentMode = 'vision';
 
-        this.audioPlayer.pause();
-        this.audioPlayer.currentTime = 0;
+        this.stopAllAudio();
     },
 
     async initBlind() {
+        this.stopAllAudio();
+
         ui.gate.classList.add('hidden');
         ui.blind.classList.remove('hidden');
         this.currentMode = 'blind';
@@ -232,6 +251,8 @@ window.app = {
     },
 
     backToGate() {
+        this.stopAllAudio();
+
         if (this.currentMode === 'blind') {
             window.location.reload();
             return;
@@ -243,8 +264,6 @@ window.app = {
         ui.vision.classList.add('hidden');
         ui.gate.classList.remove('hidden');
 
-        this.audioPlayer.pause();
-        this.audioPlayer.currentTime = 0;
         voiceState = 'idle';
         this.currentMode = null;
     },
@@ -278,7 +297,7 @@ window.app = {
                     : `أنت مساعد متخصص للمكفوفين. اشرح المشهد بتفصيل واضح واذكر الأشياء والألوان والاتجاهات.`;
 
                 const ai = await puter.ai.chat(prompt, base64);
-                reply = ai?.message?.content || String(ai || 'لم أتمكن من تحليل الصورة.');
+                reply = this.extractPuterText(ai) || 'لم أتمكن من تحليل الصورة.';
                 lastVisionContext = reply;
 
                 this.hideTyping();
@@ -332,7 +351,7 @@ window.app = {
                 signal: this.abortController.signal,
                 body: JSON.stringify({
                     message: finalMessage,
-                    history: this.chatHistory.slice(0, -1), // منع تكرار آخر رسالة
+                    history: this.chatHistory.slice(0, -1),
                     visionContext: lastVisionContext || null
                 })
             });
@@ -391,7 +410,6 @@ window.app = {
         const currentChat = this.chats[this.currentChatId];
         if (currentChat) {
             currentChat.messages = this.chatHistory;
-            // تسمية المحادثة تلقائياً بأول رسالة من المستخدم
             if (role === 'user' && currentChat.name === 'محادثة جديدة') {
                 const cleanTitle = text.replace(/\s+/g, ' ').trim();
                 currentChat.name =
@@ -452,12 +470,27 @@ window.app = {
         }
     },
 
+    stopAllAudio() {
+        this.ttsCancelled = true;
+        if (this.speakController) {
+            this.speakController.abort();
+            this.speakController = null;
+        }
+        this.audioPlayer.onended = null;
+        this.audioPlayer.onerror = null;
+        this.audioPlayer.pause();
+        this.audioPlayer.currentTime = 0;
+
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.cancel();
+        }
+    },
+
     abortRequest() {
         if (this.abortController) {
             this.abortController.abort();
-            this.audioPlayer.pause();
-            this.audioPlayer.currentTime = 0;
         }
+        this.stopAllAudio();
     },
 
     autoResize() {
@@ -553,13 +586,14 @@ window.app = {
         clearTimeout(silenceTimer);
         silenceTimer = null;
 
-        mediaRecorder.stop();
-        recordingStream?.getTracks().forEach(t => t.stop());
-        if (audioContext && audioContext.state !== 'closed') {
-            audioContext.close().catch(() => {});
-        }
-
         if (isAbsoluteSilence) {
+            mediaRecorder.onstop = null;
+            mediaRecorder.stop();
+            recordingStream?.getTracks().forEach(t => t.stop());
+            if (audioContext && audioContext.state !== 'closed') {
+                audioContext.close().catch(() => {});
+            }
+
             ui.blindStatus.textContent = 'لم يتم سماع شيء...';
             await this.playLocalAudio('/uploads/silence_exit.mp3');
             this.backToGate();
@@ -641,36 +675,142 @@ window.app = {
                 setTimeout(() => this.startRecording(), 1500);
             }
         };
+
+        mediaRecorder.stop();
+        recordingStream?.getTracks().forEach(t => t.stop());
+        if (audioContext && audioContext.state !== 'closed') {
+            audioContext.close().catch(() => {});
+        }
     },
 
-    /* ================= TTS ================= */
+    /* ================= TTS (GROQ TTS + BROWSER FALLBACK) ================= */
+    cleanSpeechText(text) {
+        return String(text || '')
+            .replace(/[#*_~`>]/g, '')
+            .replace(/^\s*[-–—•]+\s+/gm, '')
+            .replace(/\p{Extended_Pictographic}/gu, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 1200);
+    },
+
+    getArabicVoice() {
+        if (!('speechSynthesis' in window)) return null;
+        const voices = window.speechSynthesis.getVoices() || [];
+        return (
+            voices.find(v => v.lang?.toLowerCase() === 'ar-eg') ||
+            voices.find(v => v.lang?.toLowerCase().startsWith('ar-')) ||
+            voices.find(v => v.lang?.toLowerCase() === 'ar') ||
+            null
+        );
+    },
+
+    speakWithBrowser(text) {
+        if (!('speechSynthesis' in window) || this.ttsCancelled) {
+            return Promise.resolve();
+        }
+
+        const clean = this.cleanSpeechText(text);
+        if (!clean) return Promise.resolve();
+
+        return new Promise(resolve => {
+            let done = false;
+            const safetyMs = Math.min(60000, Math.max(6000, clean.length * 160));
+            const safetyTimer = setTimeout(() => finish(), safetyMs);
+
+            const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(safetyTimer);
+                resolve();
+            };
+
+            try {
+                window.speechSynthesis.cancel();
+                const utter = new SpeechSynthesisUtterance(clean);
+                const arabicVoice = this.getArabicVoice();
+                if (arabicVoice) {
+                    utter.voice = arabicVoice;
+                    utter.lang = arabicVoice.lang;
+                } else {
+                    utter.lang = 'ar-EG';
+                }
+                utter.rate = 1;
+                utter.pitch = 1;
+                utter.onend = finish;
+                utter.onerror = finish;
+
+                window.speechSynthesis.speak(utter);
+                window.speechSynthesis.resume?.();
+            } catch {
+                finish();
+            }
+        });
+    },
+
     async speak(text) {
-        if (!text) return;
+        const clean = this.cleanSpeechText(text);
+        if (!clean) return;
+
+        this.ttsCancelled = false;
         this.setVoiceState('speaking');
+
+        // 1. المحاولة الأساسية: صوت Groq من السيرفر (/speak)
+        this.speakController = new AbortController();
+        const timeoutId = setTimeout(() => this.speakController?.abort(), 45000);
 
         try {
             const res = await fetch('/speak', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text })
+                signal: this.speakController.signal,
+                body: JSON.stringify({ text: clean })
             });
 
-            const data = await res.json();
-            const file =
-                data.fileName ||
-                (data.audioUrl ? data.audioUrl.split('/').pop() : null);
+            clearTimeout(timeoutId);
 
-            if (data.ok && file) {
-                return new Promise(resolve => {
-                    this.audioPlayer.src = '/uploads/' + file;
-                    this.audioPlayer.onended = resolve;
-                    this.audioPlayer.onerror = resolve;
-                    this.audioPlayer.play().catch(resolve);
-                });
+            if (this.ttsCancelled) return;
+
+            if (res.ok) {
+                const data = await res.json();
+                const file =
+                    data.fileName ||
+                    (data.audioUrl ? data.audioUrl.split('/').pop() : null);
+
+                if (data.ok && file) {
+                    const played = await new Promise(resolve => {
+                        let finished = false;
+                        const done = (ok) => {
+                            if (finished) return;
+                            finished = true;
+                            this.audioPlayer.onended = null;
+                            this.audioPlayer.onerror = null;
+                            resolve(ok);
+                        };
+
+                        this.audioPlayer.src = '/uploads/' + file;
+                        this.audioPlayer.onended = () => done(true);
+                        this.audioPlayer.onerror = () => done(false);
+                        this.audioPlayer.play().catch(() => done(false));
+                    });
+
+                    if (played || this.ttsCancelled) return;
+                }
+            } else {
+                const errText = await res.text().catch(() => '');
+                console.error(`Groq TTS failed (${res.status}):`, errText);
             }
         } catch (err) {
-            console.error('TTS Error:', err);
+            clearTimeout(timeoutId);
+            if (this.ttsCancelled) return;
+            console.error('Groq TTS request error, falling back to browser speech:', err.message);
+        } finally {
+            clearTimeout(timeoutId);
+            this.speakController = null;
         }
+
+        // 2. بديل طوارئ فقط لو صوت Groq رجّع خطأ أو تعذّر تشغيله
+        await this.speakWithBrowser(clean);
     },
 
     /* ================= CLEAR HISTORY ================= */
@@ -783,9 +923,9 @@ window.app = {
     playLocalAudio(url) {
         return new Promise((resolve) => {
             const audio = new Audio(url);
-            audio.onended = resolve;
-            audio.onerror = resolve;
-            audio.play().catch(resolve);
+            audio.onended = () => resolve();
+            audio.onerror = () => resolve();
+            audio.play().catch(() => resolve());
         });
     },
 
