@@ -11,6 +11,7 @@ dotenv.config({ path: path.resolve(__dirname, '.env') });
 const {
     transcribeAudio,
     getChatResponse,
+    analyzeImage,
     generateSpeech
 } = require('./services/aiService');
 
@@ -94,6 +95,39 @@ app.post('/speak', async (req, res) => {
     } catch (err) {
         console.error('TTS Route Error:', err.message);
         res.status(500).json({ ok: false, error: 'TTS failed' });
+    }
+});
+
+// =============================
+// VISION ROUTE (GROQ DIRECT - NO PUTER)
+// =============================
+app.post('/vision', async (req, res) => {
+    const {
+        imageData,
+        message = '',
+        history = [],
+        mode = 'vision'
+    } = req.body;
+
+    if (!imageData) {
+        return res.status(400).json({ ok: false, error: 'لا توجد صورة' });
+    }
+
+    try {
+        const reply = await analyzeImage(
+            imageData,
+            message,
+            Array.isArray(history) ? history : [],
+            mode
+        );
+
+        res.json({ ok: true, reply });
+    } catch (err) {
+        console.error('Vision Route Error:', err.message);
+        res.status(500).json({
+            ok: false,
+            error: err?.error?.message || err.message || 'فشل تحليل الصورة'
+        });
     }
 });
 
