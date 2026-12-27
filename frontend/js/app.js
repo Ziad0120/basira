@@ -17,34 +17,35 @@ const MAX_EMPTY_TRANSCRIPTS = 2;
 /* ===== VISION MEMORY (NO BASE64) ===== */
 let lastVisionContext = null;
 
-const ui = {
-    gate: document.getElementById('gate-scr'),
-    vision: document.getElementById('vision-scr'),
-    chat: document.getElementById('chat-ui'),
-    blind: document.getElementById('blind-ui'),
-    chatBody: document.getElementById('chat-body'),
-    input: document.getElementById('chat-input'),
-    sidebar: document.getElementById('chat-sidebar'),
-    sidebarBackdrop: document.getElementById('sidebar-backdrop'),
-    chatList: document.getElementById('chat-list'),
-    filePreview: document.getElementById('file-preview-container'),
-    fileInput: document.getElementById('file-up'),
-    sendBtn: document.getElementById('send-btn'),
-    blindStatus: document.getElementById('blind-status'),
-    video: document.getElementById('video-feed')
-};
+const ui = {};
 
 const ChatStore = {
-    save: (data) => localStorage.setItem('basira_chats', JSON.stringify(data)),
-    load: () => {
+    save: function (data) {
+        try {
+            localStorage.setItem('basira_chats', JSON.stringify(data));
+        } catch (e) {
+            console.warn('Storage save failed:', e);
+        }
+    },
+    load: function () {
         try {
             return JSON.parse(localStorage.getItem('basira_chats') || '{}');
-        } catch {
+        } catch (e) {
             return {};
         }
     },
-    setCurrent: (id) => localStorage.setItem('basira_current_id', id),
-    getCurrent: () => localStorage.getItem('basira_current_id')
+    setCurrent: function (id) {
+        try {
+            localStorage.setItem('basira_current_id', id);
+        } catch (e) {}
+    },
+    getCurrent: function () {
+        try {
+            return localStorage.getItem('basira_current_id');
+        } catch (e) {
+            return null;
+        }
+    }
 };
 
 window.app = {
@@ -54,6 +55,7 @@ window.app = {
     currentMode: null,
     isSending: false,
     _isGateAnimating: false,
+    _eventsBound: false,
     audioPlayer: new Audio(),
     localAudio: null,
     cameraStream: null,
@@ -68,7 +70,22 @@ window.app = {
     _resolveSpeech: null,
 
     /* ================= INIT ================= */
-    init() {
+    init: function () {
+        ui.gate = document.getElementById('gate-scr');
+        ui.vision = document.getElementById('vision-scr');
+        ui.chat = document.getElementById('chat-ui');
+        ui.blind = document.getElementById('blind-ui');
+        ui.chatBody = document.getElementById('chat-body');
+        ui.input = document.getElementById('chat-input');
+        ui.sidebar = document.getElementById('chat-sidebar');
+        ui.sidebarBackdrop = document.getElementById('sidebar-backdrop');
+        ui.chatList = document.getElementById('chat-list');
+        ui.filePreview = document.getElementById('file-preview-container');
+        ui.fileInput = document.getElementById('file-up');
+        ui.sendBtn = document.getElementById('send-btn');
+        ui.blindStatus = document.getElementById('blind-status');
+        ui.video = document.getElementById('video-feed');
+
         const chatKeys = Object.keys(this.chats);
         if (!chatKeys.length) {
             this.createNewChat();
@@ -95,8 +112,17 @@ window.app = {
         this.playWelcome();
     },
 
-    /* ================= ARABIC TEXT NORMALIZATION & CAMERA MATCH ================= */
-    normalizeArabic(text) {
+    /* ================= HELPERS ================= */
+    escapeHtml: function (str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    },
+
+    normalizeArabic: function (text) {
         return String(text || '')
             .toLowerCase()
             .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
@@ -106,17 +132,36 @@ window.app = {
             .trim();
     },
 
-    isCameraCommand(text) {
+    isCameraCommand: function (text) {
         const norm = this.normalizeArabic(text).replace(/[.,!?؟،]/g, ' ');
+        const padded = ' ' + norm + ' ';
         return (
             /(كاميرا|كاميره|كميرا|كميره|كمره|الكام|كاميرات)/.test(norm) ||
-            /(?:^|\s)(صور|صورلي|صوري|التقط|لقطه)(?:\s|$)/.test(norm) ||
+            /\s(صور|صورلي|صوري|التقط|لقطه)\s/.test(padded) ||
             /(شوف|وش|ايش|ايه|ماذا|اوصف|وصف|اشرح|اقرا).*(قدامي|امامي|حولي|المكان|المشهد|الورقه|النص|الكتاب)/.test(norm)
         );
     },
 
+    getSupportedAudioMime: function () {
+        if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) {
+            return '';
+        }
+        const candidates = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/mp4',
+            'audio/ogg;codecs=opus'
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+            if (MediaRecorder.isTypeSupported(candidates[i])) {
+                return candidates[i];
+            }
+        }
+        return '';
+    },
+
     /* ================= VOICE STATE ================= */
-    setVoiceState(state) {
+    setVoiceState: function (state) {
         voiceState = state;
         if (!ui.blindStatus) return;
 
@@ -131,7 +176,7 @@ window.app = {
     },
 
     /* ================= MIC TAP (INTERRUPT / SEND / START) ================= */
-    handleMicTap() {
+    handleMicTap: function () {
         if (voiceState === 'recording') {
             this.stopRecording(false);
             return;
@@ -150,7 +195,7 @@ window.app = {
         this.startRecording();
     },
 
-    interruptVoice() {
+    interruptVoice: function () {
         this.voiceSessionId++;
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
@@ -170,26 +215,34 @@ window.app = {
             if (mediaRecorder.state === 'recording') {
                 try {
                     mediaRecorder.stop();
-                } catch {}
+                } catch (e) {}
             }
         }
 
-        recordingStream?.getTracks().forEach(t => t.stop());
-        recordingStream = null;
+        if (recordingStream) {
+            recordingStream.getTracks().forEach(function (t) {
+                t.stop();
+            });
+            recordingStream = null;
+        }
 
         if (audioContext && audioContext.state !== 'closed') {
-            audioContext.close().catch(() => {});
+            audioContext.close().catch(function () {});
         }
         audioContext = null;
 
         emptyTranscriptCount = 0;
         voiceState = 'idle';
-        navigator.vibrate?.(40);
+        if (navigator.vibrate) {
+            navigator.vibrate(40);
+        }
     },
 
-    stopCamera() {
+    stopCamera: function () {
         if (this.cameraStream) {
-            this.cameraStream.getTracks().forEach(t => t.stop());
+            this.cameraStream.getTracks().forEach(function (t) {
+                t.stop();
+            });
             this.cameraStream = null;
         }
         if (ui.video) {
@@ -198,9 +251,10 @@ window.app = {
         }
     },
 
-    /* ================= CAMERA -> BACKEND /vision -> GROQ (NO PUTER) ================= */
-    async captureAndDescribe(userQuestion, sessionId, historyBefore = []) {
+    /* ================= CAMERA -> BACKEND /vision -> GROQ ================= */
+    captureAndDescribe: async function (userQuestion, sessionId, historyBefore) {
         if (!ui.video) return;
+        const safeHistory = Array.isArray(historyBefore) ? historyBefore : [];
 
         try {
             this.setVoiceState('thinking');
@@ -210,29 +264,35 @@ window.app = {
                 stream = await navigator.mediaDevices.getUserMedia({
                     video: { facingMode: { ideal: 'environment' } }
                 });
-            } catch {
+            } catch (camErr) {
                 stream = await navigator.mediaDevices.getUserMedia({ video: true });
             }
 
             if (sessionId !== this.voiceSessionId) {
-                stream.getTracks().forEach(t => t.stop());
+                stream.getTracks().forEach(function (t) {
+                    t.stop();
+                });
                 return;
             }
 
             this.cameraStream = stream;
             ui.video.classList.remove('hidden');
             ui.video.srcObject = stream;
-            await ui.video.play().catch(() => {});
+            await ui.video.play().catch(function () {});
 
-            await new Promise(resolve => {
-                if (ui.video.readyState >= 2 && ui.video.videoWidth > 0) return resolve();
+            await new Promise(function (resolve) {
+                if (ui.video.readyState >= 2 && ui.video.videoWidth > 0) {
+                    return resolve();
+                }
                 const timer = setTimeout(resolve, 1800);
-                ui.video.onloadedmetadata = () => {
+                ui.video.onloadedmetadata = function () {
                     clearTimeout(timer);
                     resolve();
                 };
             });
-            await new Promise(r => setTimeout(r, 600));
+            await new Promise(function (r) {
+                setTimeout(r, 600);
+            });
 
             if (sessionId !== this.voiceSessionId) {
                 this.stopCamera();
@@ -261,16 +321,18 @@ window.app = {
                 headers: { 'Content-Type': 'application/json' },
                 signal: this.blindAbortController.signal,
                 body: JSON.stringify({
-                    imageData,
+                    imageData: imageData,
                     message: userQuestion || 'إيش موجود قدامي باختصار؟',
-                    history: historyBefore,
+                    history: safeHistory,
                     mode: 'blind'
                 })
             });
 
             if (sessionId !== this.voiceSessionId) return;
 
-            const visionData = await visionRes.json().catch(() => ({}));
+            const visionData = await visionRes.json().catch(function () {
+                return {};
+            });
             this.stopLocalAudio();
 
             if (!visionRes.ok || !visionData.ok || !visionData.reply) {
@@ -280,9 +342,10 @@ window.app = {
                 await this.speak(errMsg, sessionId);
                 if (sessionId === this.voiceSessionId) {
                     this.setVoiceState('idle');
-                    this.restartTimer = setTimeout(() => {
-                        if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
-                            this.startRecording();
+                    const self = this;
+                    this.restartTimer = setTimeout(function () {
+                        if (sessionId === self.voiceSessionId && self.currentMode === 'blind') {
+                            self.startRecording();
                         }
                     }, 800);
                 }
@@ -300,23 +363,27 @@ window.app = {
             if (sessionId !== this.voiceSessionId) return;
 
             this.setVoiceState('idle');
-            this.restartTimer = setTimeout(() => {
-                if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
-                    this.startRecording();
+            const self = this;
+            this.restartTimer = setTimeout(function () {
+                if (sessionId === self.voiceSessionId && self.currentMode === 'blind') {
+                    self.startRecording();
                 }
             }, 600);
         } catch (err) {
             this.stopCamera();
-            if (err.name === 'AbortError' || sessionId !== this.voiceSessionId) return;
+            if (err && (err.name === 'AbortError' || sessionId !== this.voiceSessionId)) {
+                return;
+            }
 
             console.error('Camera Error:', err);
             this.stopLocalAudio();
             await this.speak('لم أتمكن من فتح الكاميرا، تأكد من إعطاء صلاحية الكاميرا.', sessionId);
             if (sessionId === this.voiceSessionId) {
                 this.setVoiceState('idle');
-                this.restartTimer = setTimeout(() => {
-                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
-                        this.startRecording();
+                const self = this;
+                this.restartTimer = setTimeout(function () {
+                    if (sessionId === self.voiceSessionId && self.currentMode === 'blind') {
+                        self.startRecording();
                     }
                 }, 800);
             }
@@ -324,7 +391,7 @@ window.app = {
     },
 
     /* ================= NAVIGATION (ORIGINAL SMOOTH ANIMATION) ================= */
-    showVisionOptionsAnimated() {
+    showVisionOptionsAnimated: function () {
         if (this._isGateAnimating) return;
 
         if (localStorage.getItem('basira_gate_seen')) {
@@ -349,33 +416,33 @@ window.app = {
         blind.classList.add('hide-side');
         vision.classList.add('expand-x');
 
-        setTimeout(() => {
+        setTimeout(function () {
             visionContent.classList.add('center-screen');
         }, 100);
 
-        let details;
+        let details = null;
+        const self = this;
 
-        setTimeout(() => {
+        setTimeout(function () {
             visionContent.classList.add('move-up');
 
             details = document.createElement('div');
             details.className = 'details-text';
-            details.innerHTML = `
-                <h3>منظومة بصيرة الذكية</h3>
-                <p>تكنولوجيا متقدمة لتحويل المشاهد البصرية إلى بيانات منطقية.</p>
-            `;
+            details.innerHTML =
+                '<h3>منظومة بصيرة الذكية</h3>' +
+                '<p>تكنولوجيا متقدمة لتحويل المشاهد البصرية إلى بيانات منطقية.</p>';
 
             ui.gate.appendChild(details);
 
-            setTimeout(() => {
-                details.classList.add('show');
+            setTimeout(function () {
+                if (details) details.classList.add('show');
             }, 100);
         }, 1400);
 
-        setTimeout(() => {
+        setTimeout(function () {
             ui.gate.classList.add('collapse-up');
 
-            setTimeout(() => {
+            setTimeout(function () {
                 ui.gate.classList.add('hidden');
                 ui.vision.classList.remove('hidden');
 
@@ -389,12 +456,12 @@ window.app = {
                 ui.gate.classList.remove('collapse-up');
 
                 localStorage.setItem('basira_gate_seen', '1');
-                this._isGateAnimating = false;
+                self._isGateAnimating = false;
             }, 1000);
         }, 6500);
     },
 
-    initVision(mode) {
+    initVision: function (mode) {
         document.body.classList.remove('normal', 'low-vision', 'color-blind');
         document.body.classList.add(mode);
         localStorage.setItem('basira_vision_mode', mode);
@@ -407,7 +474,7 @@ window.app = {
         this.scrollToBottom();
     },
 
-    async initBlind() {
+    initBlind: async function () {
         if (this._isGateAnimating) return;
         this.interruptVoice();
 
@@ -415,10 +482,12 @@ window.app = {
         ui.blind.classList.remove('hidden');
         this.currentMode = 'blind';
 
-        let id = Object.keys(this.chats).find(c => c.startsWith('blind_'));
+        let id = Object.keys(this.chats).find(function (c) {
+            return c.startsWith('blind_');
+        });
         if (!id) {
             id = 'blind_' + Date.now();
-            this.chats[id] = { id, name: 'شات كفيف', messages: [] };
+            this.chats[id] = { id: id, name: 'شات كفيف', messages: [] };
             ChatStore.save(this.chats);
         }
         this.loadChat(id);
@@ -433,7 +502,7 @@ window.app = {
         this.startRecording();
     },
 
-    backToGate() {
+    backToGate: function () {
         this.interruptVoice();
 
         if (this.currentMode === 'blind') {
@@ -449,12 +518,12 @@ window.app = {
 
         const vision = document.querySelector('.vision-side');
         const blind = document.querySelector('.blind-side');
-        const visionContent = vision?.querySelector('.content-box');
-        const blindContent = blind?.querySelector('.content-box');
+        const visionContent = vision ? vision.querySelector('.content-box') : null;
+        const blindContent = blind ? blind.querySelector('.content-box') : null;
 
-        vision?.classList.remove('expand-x');
-        blind?.classList.remove('hide-side');
-        visionContent?.classList.remove('center-screen', 'move-up');
+        if (vision) vision.classList.remove('expand-x');
+        if (blind) blind.classList.remove('hide-side');
+        if (visionContent) visionContent.classList.remove('center-screen', 'move-up');
         if (blindContent) blindContent.style.opacity = '1';
 
         const details = document.querySelector('.details-text');
@@ -467,25 +536,29 @@ window.app = {
     },
 
     /* ================= CHAT & IMAGES (100% BACKEND GROQ) ================= */
-    async handleSend() {
-        const text = ui.input.value.trim();
+    handleSend: async function () {
+        const text = ui.input ? ui.input.value.trim() : '';
         if ((!text && !selectedFile) || this.isSending) return;
 
         this.isSending = true;
         this.updateSendButton(true);
 
-        ui.input.value = '';
-        this.autoResize();
+        if (ui.input) {
+            ui.input.value = '';
+            this.autoResize();
+        }
 
         const activeMode = this.currentMode || 'vision';
-        const historyBefore = [...this.chatHistory];
+        const historyBefore = this.chatHistory.slice();
 
         try {
-            /* ===== 1. IMAGE FILE (BACKEND /vision -> GROQ) ===== */
-            if (selectedFile && selectedFile.type.startsWith('image/')) {
-                const base64 = await this.fileToBase64(selectedFile);
+            /* ===== 1. IMAGE FILE (COMPRESSED -> BACKEND /vision -> GROQ) ===== */
+            if (selectedFile && selectedFile.type && selectedFile.type.startsWith('image/')) {
+                const imageFile = selectedFile;
+                const compressedBase64 = await this.compressImageFile(imageFile, 1280, 0.8);
+
                 if (text) this.append(text, 'user');
-                this.append(base64, 'user');
+                this.append(compressedBase64, 'user');
                 this.clearFile();
                 this.showTyping();
 
@@ -495,18 +568,21 @@ window.app = {
                     headers: { 'Content-Type': 'application/json' },
                     signal: this.abortController.signal,
                     body: JSON.stringify({
-                        imageData: base64,
+                        imageData: compressedBase64,
                         message: text || 'إيش موجود في الصورة باختصار؟',
                         history: historyBefore,
                         mode: activeMode
                     })
                 });
 
-                const visionData = await visionRes.json().catch(() => ({}));
+                const visionData = await visionRes.json().catch(function () {
+                    return {};
+                });
                 this.hideTyping();
 
                 if (!visionRes.ok || !visionData.ok) {
-                    this.append(`❌ ${visionData.error || 'تعذّر تحليل الصورة من السيرفر.'}`, 'bot');
+                    const errText = visionData.error || 'تعذّر تحليل الصورة من السيرفر.';
+                    this.append('❌ ' + errText, 'bot');
                     return;
                 }
 
@@ -526,31 +602,117 @@ window.app = {
                 const fileToUpload = selectedFile;
                 this.clearFile();
 
-                this.append(
-                    text ? `📎 ${fileToUpload.name}\n${text}` : `📎 تحليل الملف: ${fileToUpload.name}`, 'user' ); this.showTyping();  const formData = new FormData(); formData.append('file', fileToUpload);  const uploadRes = await fetch('/upload-file', { method: 'POST', body: formData }); const uploadData = await uploadRes.json();  if (!uploadData.ok) { this.hideTyping(); this.append(`❌ ${uploadData.error || 'فشل قراءة الملف'}`, 'bot');
+                const userPreview = text
+                    ? '📎 ' + fileToUpload.name + '\n' + text
+                    : '📎 تحليل الملف: ' + fileToUpload.name;
+                this.append(userPreview, 'user');
+                this.showTyping();
+
+                const formData = new FormData();
+                formData.append('file', fileToUpload);
+
+                const uploadRes = await fetch('/upload-file', {
+                    method: 'POST',
+                    body: formData
+                });
+                const uploadData = await uploadRes.json().catch(function () {
+                    return {};
+                });
+
+                if (!uploadRes.ok || !uploadData.ok) {
+                    this.hideTyping();
+                    this.append('❌ ' + (uploadData.error || 'فشل قراءة الملف'), 'bot');
                     return;
                 }
 
-                finalMessage = `${text \vert{}\vert{} 'لخّص هذا الملف باختصار:'}\n\nمحتوى الملف (${fileToUpload.name}):\n${uploadData.content}`; } else { this.append(text, 'user'); this.showTyping(); }  /* ===== 3. TEXT CHAT (BACKEND /chat -> GROQ) ===== */ this.abortController = new AbortController();  const res = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: this.abortController.signal, body: JSON.stringify({ message: finalMessage, history: historyBefore, visionContext: lastVisionContext \vert{}\vert{} null, mode: activeMode }) });  const data = await res.json(); const reply = data.reply \vert{}\vert{} data.error \vert{}\vert{} '❌ حدث خطأ غير متوقع.';  this.hideTyping(); this.append(reply, 'bot');  if (activeMode === 'blind') { await this.speak(reply); } } catch (err) { this.hideTyping(); if (err.name === 'AbortError') { this.append('⏹️ تم إيقاف الرد.', 'bot', false); } else { this.append('❌ تعذّر الاتصال بالسيرفر: ' + err.message, 'bot', false); } } finally { this.isSending = false; this.abortController = null; this.updateSendButton(false); } },  /* ================= SCROLL & APPEND ================= */ scrollToBottom() { if (!ui.chatBody) return; requestAnimationFrame(() => { ui.chatBody.scrollTop = ui.chatBody.scrollHeight; }); },  append(text, role, save = true) { const empty = ui.chatBody.querySelector('.empty-chat-placeholder'); if (empty) empty.remove();  const div = document.createElement('div'); div.className = `msg ${role}-msg`;
+                const docPrompt = text || 'لخّص هذا الملف باختصار:';
+                finalMessage =
+                    docPrompt +
+                    '\n\nمحتوى الملف (' +
+                    fileToUpload.name +
+                    '):\n' +
+                    (uploadData.content || '');
+            } else {
+                this.append(text, 'user');
+                this.showTyping();
+            }
+
+            /* ===== 3. TEXT CHAT (BACKEND /chat -> GROQ) ===== */
+            this.abortController = new AbortController();
+
+            const res = await fetch('/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: this.abortController.signal,
+                body: JSON.stringify({
+                    message: finalMessage,
+                    history: historyBefore,
+                    visionContext: lastVisionContext || null,
+                    mode: activeMode
+                })
+            });
+
+            const data = await res.json().catch(function () {
+                return {};
+            });
+            const reply = data.reply || data.error || '❌ حدث خطأ غير متوقع.';
+
+            this.hideTyping();
+            this.append(reply, 'bot');
+
+            if (activeMode === 'blind') {
+                await this.speak(reply);
+            }
+        } catch (err) {
+            this.hideTyping();
+            if (err && err.name === 'AbortError') {
+                this.append('⏹️ تم إيقاف الرد.', 'bot', false);
+            } else {
+                const msg = err && err.message ? err.message : 'خطأ في الاتصال';
+                this.append('❌ تعذّر الاتصال بالسيرفر: ' + msg, 'bot', false);
+            }
+        } finally {
+            this.isSending = false;
+            this.abortController = null;
+            this.updateSendButton(false);
+        }
+    },
+
+    /* ================= SCROLL & APPEND ================= */
+    scrollToBottom: function () {
+        if (!ui.chatBody) return;
+        requestAnimationFrame(function () {
+            ui.chatBody.scrollTop = ui.chatBody.scrollHeight;
+        });
+    },
+
+    append: function (text, role, save) {
+        if (!ui.chatBody) return;
+        const shouldSave = save !== false;
+
+        const empty = ui.chatBody.querySelector('.empty-chat-placeholder');
+        if (empty) empty.remove();
+
+        const div = document.createElement('div');
+        div.className = 'msg ' + role + '-msg';
         div.setAttribute('dir', 'auto');
 
         const isImage = typeof text === 'string' && text.startsWith('data:image');
+        const self = this;
 
         if (isImage) {
             const img = document.createElement('img');
             img.src = text;
             img.alt = 'صورة مرفقة';
-            img.style.maxWidth = '100%';
-            img.style.borderRadius = '12px';
-            img.style.display = 'block';
-            img.onload = () => this.scrollToBottom();
+            img.onload = function () {
+                self.scrollToBottom();
+            };
             div.appendChild(img);
         } else {
-            const safeText = String(text)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+            const safeText = this.escapeHtml(text)
+                .replace(/\*\*(.+?)\*\*/g, function (_, inner) {
+                    return '<strong>' + inner + '</strong>';
+                })
                 .replace(/\n/g, '<br>');
             div.innerHTML = safeText;
         }
@@ -558,15 +720,15 @@ window.app = {
         ui.chatBody.appendChild(div);
         this.scrollToBottom();
 
-        if (!save || isImage) return;
+        if (!shouldSave || isImage) return;
 
-        this.chatHistory.push({ role, content: text });
+        this.chatHistory.push({ role: role, content: text });
 
         const currentChat = this.chats[this.currentChatId];
         if (currentChat) {
             currentChat.messages = this.chatHistory;
             if (role === 'user' && currentChat.name === 'محادثة جديدة') {
-                const cleanTitle = text.replace(/\s+/g, ' ').trim();
+                const cleanTitle = String(text).replace(/\s+/g, ' ').trim();
                 currentChat.name =
                     cleanTitle.length > 28 ? cleanTitle.slice(0, 28) + '...' : cleanTitle;
             }
@@ -575,57 +737,93 @@ window.app = {
         }
     },
 
-    renderEmptyPlaceholder() {
-        ui.chatBody.innerHTML = `
-            <div class="empty-chat-placeholder">
-                <i class="fas fa-comment-dots"></i>
-                <h3>مرحباً بك في بصيرة</h3>
-                <p>ابدأ المحادثة الآن أو ارفع صورة أو ملفاً لتحليله</p>
-            </div>
-        `;
+    renderEmptyPlaceholder: function () {
+        if (!ui.chatBody) return;
+        ui.chatBody.innerHTML =
+            '<div class="empty-chat-placeholder">' +
+            '<i class="fas fa-comment-dots"></i>' +
+            '<h3>مرحباً بك في بصيرة</h3>' +
+            '<p>ابدأ المحادثة الآن أو ارفع صورة أو ملفاً لتحليله</p>' +
+            '</div>';
     },
 
-    /* ================= FILE ================= */
-    handleFileSelect(e) {
-        selectedFile = e.target.files[0];
-        if (!selectedFile) return;
+    /* ================= FILE & IMAGE COMPRESSION ================= */
+    handleFileSelect: function (e) {
+        selectedFile = e.target.files ? e.target.files[0] : null;
+        if (!selectedFile || !ui.filePreview) return;
 
-        ui.filePreview.innerHTML = `
-            <div class="file-bubble">
-                <span><i class="fas fa-file"></i> ${selectedFile.name}</span>
-                <button type="button" onclick="app.clearFile()" aria-label="إزالة الملف">×</button>
-            </div>`;
+        const safeName = this.escapeHtml(selectedFile.name);
+        ui.filePreview.innerHTML =
+            '<div class="file-bubble">' +
+            '<span><i class="fas fa-file"></i> ' + safeName + '</span>' +
+            '<button type="button" onclick="app.clearFile()" aria-label="إزالة الملف">×</button>' +
+            '</div>';
         ui.filePreview.classList.remove('hidden');
     },
 
-    clearFile() {
+    clearFile: function () {
         selectedFile = null;
-        ui.filePreview.innerHTML = '';
-        ui.filePreview.classList.add('hidden');
-        ui.fileInput.value = '';
+        if (ui.filePreview) {
+            ui.filePreview.innerHTML = '';
+            ui.filePreview.classList.add('hidden');
+        }
+        if (ui.fileInput) {
+            ui.fileInput.value = '';
+        }
     },
 
-    fileToBase64(file) {
-        return new Promise((resolve, reject) => {
+    fileToBase64: function (file) {
+        return new Promise(function (resolve, reject) {
             const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
+            reader.onload = function () {
+                resolve(reader.result);
+            };
             reader.onerror = reject;
             reader.readAsDataURL(file);
         });
     },
 
+    compressImageFile: async function (file, maxDim, quality) {
+        const rawBase64 = await this.fileToBase64(file);
+        return new Promise(function (resolve) {
+            const img = new Image();
+            img.onload = function () {
+                try {
+                    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(img.width * scale));
+                    canvas.height = Math.max(1, Math.round(img.height * scale));
+                    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+                    resolve(canvas.toDataURL('image/jpeg', quality));
+                } catch (e) {
+                    resolve(rawBase64);
+                }
+            };
+            img.onerror = function () {
+                resolve(rawBase64);
+            };
+            img.src = rawBase64;
+        });
+    },
+
     /* ================= UI ================= */
-    updateSendButton(thinking) {
+    updateSendButton: function (thinking) {
+        if (!ui.sendBtn) return;
+        const self = this;
         if (thinking) {
             ui.sendBtn.innerHTML = '<i class="fas fa-stop"></i>';
-            ui.sendBtn.onclick = () => this.abortRequest();
+            ui.sendBtn.onclick = function () {
+                self.abortRequest();
+            };
         } else {
             ui.sendBtn.innerHTML = '<i class="fas fa-paper-plane"></i>';
-            ui.sendBtn.onclick = () => this.handleSend();
+            ui.sendBtn.onclick = function () {
+                self.handleSend();
+            };
         }
     },
 
-    stopLocalAudio() {
+    stopLocalAudio: function () {
         if (this.localAudio) {
             this.localAudio.onended = null;
             this.localAudio.onerror = null;
@@ -640,7 +838,7 @@ window.app = {
         }
     },
 
-    stopAllAudio() {
+    stopAllAudio: function () {
         this.ttsCancelled = true;
 
         if (this.speakController) {
@@ -670,20 +868,21 @@ window.app = {
         }
     },
 
-    abortRequest() {
+    abortRequest: function () {
         if (this.abortController) {
             this.abortController.abort();
         }
         this.stopAllAudio();
     },
 
-    autoResize() {
+    autoResize: function () {
+        if (!ui.input) return;
         ui.input.style.height = 'auto';
         ui.input.style.height = Math.min(ui.input.scrollHeight, 140) + 'px';
     },
 
-    showTyping() {
-        if (document.getElementById('typing')) return;
+    showTyping: function () {
+        if (!ui.chatBody || document.getElementById('typing')) return;
         const div = document.createElement('div');
         div.id = 'typing';
         div.className = 'msg bot-msg typing';
@@ -692,19 +891,20 @@ window.app = {
         this.scrollToBottom();
     },
 
-    hideTyping() {
-        document.getElementById('typing')?.remove();
+    hideTyping: function () {
+        const el = document.getElementById('typing');
+        if (el) el.remove();
     },
 
-    changeVisionMode() {
+    changeVisionMode: function () {
         this.toggleSidebar(false);
-        ui.vision.classList.remove('hidden');
+        if (ui.vision) ui.vision.classList.remove('hidden');
     },
 
     /* ================= VOICE SYSTEM ================= */
-    async startRecording() {
+    startRecording: async function () {
         if (voiceState !== 'idle') return;
-        if (!navigator.mediaDevices?.getUserMedia) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
 
         const sessionId = ++this.voiceSessionId;
         this.setVoiceState('preparing');
@@ -713,20 +913,26 @@ window.app = {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 
             if (sessionId !== this.voiceSessionId) {
-                stream.getTracks().forEach(t => t.stop());
+                stream.getTracks().forEach(function (t) {
+                    t.stop();
+                });
                 return;
             }
 
             recordingStream = stream;
-            mediaRecorder = new MediaRecorder(recordingStream);
+            const mimeType = this.getSupportedAudioMime();
+            mediaRecorder = mimeType
+                ? new MediaRecorder(recordingStream, { mimeType: mimeType })
+                : new MediaRecorder(recordingStream);
             audioChunks = [];
 
-            mediaRecorder.ondataavailable = e => {
-                if (e.data.size > 0) audioChunks.push(e.data);
+            mediaRecorder.ondataavailable = function (e) {
+                if (e.data && e.data.size > 0) audioChunks.push(e.data);
             };
             mediaRecorder.start();
 
-            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            audioContext = new AudioCtx();
             sourceNode = audioContext.createMediaStreamSource(recordingStream);
             analyser = audioContext.createAnalyser();
             analyser.fftSize = 256;
@@ -736,12 +942,17 @@ window.app = {
             this.setVoiceState('recording');
 
             let hasStartedSpeaking = false;
+            const self = this;
 
-            const checkSilence = () => {
-                if (voiceState !== 'recording' || sessionId !== this.voiceSessionId) return;
+            const checkSilence = function () {
+                if (voiceState !== 'recording' || sessionId !== self.voiceSessionId) return;
 
                 analyser.getByteFrequencyData(dataArray);
-                const volume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
+                let sum = 0;
+                for (let i = 0; i < dataArray.length; i++) {
+                    sum += dataArray[i];
+                }
+                const volume = sum / dataArray.length;
 
                 if (volume > silenceThreshold + 5) {
                     hasStartedSpeaking = true;
@@ -750,31 +961,34 @@ window.app = {
                 if (volume < silenceThreshold) {
                     const currentDelay = hasStartedSpeaking ? silenceDelay : 6000;
                     if (!silenceTimer) {
-                        silenceTimer = setTimeout(
-                            () => this.stopRecording(!hasStartedSpeaking),
-                            currentDelay
-                        );
+                        silenceTimer = setTimeout(function () {
+                            self.stopRecording(!hasStartedSpeaking);
+                        }, currentDelay);
                     }
                 } else {
                     clearTimeout(silenceTimer);
                     silenceTimer = null;
                 }
 
-                if (mediaRecorder?.state === 'recording' && sessionId === this.voiceSessionId) {
+                if (
+                    mediaRecorder &&
+                    mediaRecorder.state === 'recording' &&
+                    sessionId === self.voiceSessionId
+                ) {
                     requestAnimationFrame(checkSilence);
                 }
             };
 
             checkSilence();
         } catch (err) {
-            console.error(err);
+            console.error('Mic Error:', err);
             if (sessionId === this.voiceSessionId) {
-                voiceState = 'idle';
+                this.setVoiceState('idle');
             }
         }
     },
 
-    async stopRecording(isAbsoluteSilence = false) {
+    stopRecording: async function (isAbsoluteSilence) {
         if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
         if (voiceState !== 'recording') return;
 
@@ -786,12 +1000,17 @@ window.app = {
         if (isAbsoluteSilence) {
             mediaRecorder.onstop = null;
             mediaRecorder.stop();
-            recordingStream?.getTracks().forEach(t => t.stop());
+            if (recordingStream) {
+                recordingStream.getTracks().forEach(function (t) {
+                    t.stop();
+                });
+                recordingStream = null;
+            }
             if (audioContext && audioContext.state !== 'closed') {
-                audioContext.close().catch(() => {});
+                audioContext.close().catch(function () {});
             }
 
-            ui.blindStatus.textContent = 'لم يتم سماع شيء...';
+            if (ui.blindStatus) ui.blindStatus.textContent = 'لم يتم سماع شيء...';
             await this.playLocalAudio('/uploads/silence_exit.mp3');
             if (sessionId === this.voiceSessionId) {
                 this.backToGate();
@@ -799,24 +1018,34 @@ window.app = {
             return;
         }
 
-        mediaRecorder.onstop = async () => {
-            if (sessionId !== this.voiceSessionId) return;
+        const self = this;
+        const recordedMime = mediaRecorder.mimeType || 'audio/webm';
 
-            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+        mediaRecorder.onstop = async function () {
+            if (sessionId !== self.voiceSessionId) return;
+
+            const ext = recordedMime.indexOf('mp4') !== -1
+                ? 'mp4'
+                : recordedMime.indexOf('ogg') !== -1
+                    ? 'ogg'
+                    : 'webm';
+            const blob = new Blob(audioChunks, { type: recordedMime });
             const form = new FormData();
-            form.append('audio', blob, 'voice.webm');
+            form.append('audio', blob, 'voice.' + ext);
 
-            this.blindAbortController = new AbortController();
+            self.blindAbortController = new AbortController();
 
             try {
                 const res = await fetch('/transcribe', {
                     method: 'POST',
                     body: form,
-                    signal: this.blindAbortController.signal
+                    signal: self.blindAbortController.signal
                 });
-                if (sessionId !== this.voiceSessionId) return;
+                if (sessionId !== self.voiceSessionId) return;
 
-                const data = await res.json();
+                const data = await res.json().catch(function () {
+                    return {};
+                });
 
                 const rawText = data.text || '';
                 const cleanText = rawText.replace(/[.,!?؟،\s]/g, '');
@@ -827,45 +1056,49 @@ window.app = {
 
                 const isHallucination =
                     !cleanText ||
-                    hallucinations.some(h => cleanText.includes(h)) ||
+                    hallucinations.some(function (h) {
+                        return cleanText.indexOf(h) !== -1;
+                    }) ||
                     cleanText.length <= 2;
 
                 if (isHallucination) {
                     emptyTranscriptCount++;
                     if (emptyTranscriptCount < MAX_EMPTY_TRANSCRIPTS) {
-                        ui.blindStatus.textContent = 'لم أسمع بوضوح...';
-                        await this.playLocalAudio('/uploads/repeat.mp3');
-                        if (sessionId !== this.voiceSessionId) return;
+                        if (ui.blindStatus) ui.blindStatus.textContent = 'لم أسمع بوضوح...';
+                        await self.playLocalAudio('/uploads/repeat.mp3');
+                        if (sessionId !== self.voiceSessionId) return;
                         voiceState = 'idle';
-                        return this.startRecording();
+                        return self.startRecording();
                     }
                     emptyTranscriptCount = 0;
-                    ui.blindStatus.textContent = 'لم أتمكن من سماعك...';
-                    await this.playLocalAudio('/uploads/silence_exit.mp3');
-                    if (sessionId === this.voiceSessionId) {
-                        this.backToGate();
+                    if (ui.blindStatus) ui.blindStatus.textContent = 'لم أتمكن من سماعك...';
+                    await self.playLocalAudio('/uploads/silence_exit.mp3');
+                    if (sessionId === self.voiceSessionId) {
+                        self.backToGate();
                     }
                     return;
                 }
 
                 emptyTranscriptCount = 0;
                 const userText = rawText.trim();
-                const historyBefore = [...this.chatHistory];
-                this.append(userText, 'user');
+                const historyBefore = self.chatHistory.slice();
+                self.append(userText, 'user');
 
                 /* ================= CAMERA COMMAND ================= */
-                if (this.isCameraCommand(userText)) {
-                    await this.captureAndDescribe(userText, sessionId, historyBefore);
+                if (self.isCameraCommand(userText)) {
+                    await self.captureAndDescribe(userText, sessionId, historyBefore);
                     return;
                 }
 
-                ui.blindStatus.textContent = 'جاري التفكير... (اضغط للمقاطعة)';
-                this.playLocalAudio('/uploads/thinking.mp3');
+                if (ui.blindStatus) {
+                    ui.blindStatus.textContent = 'جاري التفكير... (اضغط للمقاطعة)';
+                }
+                self.playLocalAudio('/uploads/thinking.mp3');
 
                 const chatRes = await fetch('/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    signal: this.blindAbortController.signal,
+                    signal: self.blindAbortController.signal,
                     body: JSON.stringify({
                         message: userText,
                         history: historyBefore,
@@ -873,52 +1106,63 @@ window.app = {
                         mode: 'blind'
                     })
                 });
-                if (sessionId !== this.voiceSessionId) return;
+                if (sessionId !== self.voiceSessionId) return;
 
-                const chatData = await chatRes.json();
+                const chatData = await chatRes.json().catch(function () {
+                    return {};
+                });
                 const reply = chatData.reply || 'حدث خطأ أثناء معالجة الرد.';
-                this.append(reply, 'bot');
+                self.append(reply, 'bot');
 
-                this.stopLocalAudio();
-                ui.blindStatus.textContent = 'يتم النطق... (اضغط للمقاطعة)';
-                await this.playLocalAudio('/uploads/speaking.mp3');
-                if (sessionId !== this.voiceSessionId) return;
+                self.stopLocalAudio();
+                if (ui.blindStatus) {
+                    ui.blindStatus.textContent = 'يتم النطق... (اضغط للمقاطعة)';
+                }
+                await self.playLocalAudio('/uploads/speaking.mp3');
+                if (sessionId !== self.voiceSessionId) return;
 
-                await this.speak(reply, sessionId);
-                if (sessionId !== this.voiceSessionId) return;
+                await self.speak(reply, sessionId);
+                if (sessionId !== self.voiceSessionId) return;
 
-                this.setVoiceState('idle');
-                this.restartTimer = setTimeout(() => {
-                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
-                        this.startRecording();
+                self.setVoiceState('idle');
+                self.restartTimer = setTimeout(function () {
+                    if (sessionId === self.voiceSessionId && self.currentMode === 'blind') {
+                        self.startRecording();
                     }
                 }, 600);
             } catch (err) {
-                if (err.name === 'AbortError' || sessionId !== this.voiceSessionId) return;
+                if (err && (err.name === 'AbortError' || sessionId !== self.voiceSessionId)) {
+                    return;
+                }
 
-                console.error(err);
-                this.setVoiceState('idle');
-                this.restartTimer = setTimeout(() => {
-                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
-                        this.startRecording();
+                console.error('Voice Loop Error:', err);
+                self.setVoiceState('idle');
+                self.restartTimer = setTimeout(function () {
+                    if (sessionId === self.voiceSessionId && self.currentMode === 'blind') {
+                        self.startRecording();
                     }
                 }, 1500);
             } finally {
-                if (sessionId === this.voiceSessionId) {
-                    this.blindAbortController = null;
+                if (sessionId === self.voiceSessionId) {
+                    self.blindAbortController = null;
                 }
             }
         };
 
         mediaRecorder.stop();
-        recordingStream?.getTracks().forEach(t => t.stop());
+        if (recordingStream) {
+            recordingStream.getTracks().forEach(function (t) {
+                t.stop();
+            });
+            recordingStream = null;
+        }
         if (audioContext && audioContext.state !== 'closed') {
-            audioContext.close().catch(() => {});
+            audioContext.close().catch(function () {});
         }
     },
 
     /* ================= TTS (GROQ TTS + BROWSER FALLBACK) ================= */
-    cleanSpeechText(text) {
+    cleanSpeechText: function (text) {
         return String(text || '')
             .replace(/[#*_~`>|]/g, '')
             .replace(/^\s*[-–—•]+\s+/gm, '')
@@ -928,21 +1172,33 @@ window.app = {
             .slice(0, 1200);
     },
 
-    getArabicVoice() {
+    getArabicVoice: function () {
         if (!('speechSynthesis' in window)) return null;
         const voices = window.speechSynthesis.getVoices() || [];
         return (
-            voices.find(v => v.lang?.toLowerCase() === 'ar-eg') ||
-            voices.find(v => v.lang?.toLowerCase().startsWith('ar-')) ||
-            voices.find(v => v.lang?.toLowerCase() === 'ar') ||
+            voices.find(function (v) {
+                return v.lang && v.lang.toLowerCase() === 'ar-eg';
+            }) ||
+            voices.find(function (v) {
+                return v.lang && v.lang.toLowerCase().startsWith('ar-');
+            }) ||
+            voices.find(function (v) {
+                return v.lang && v.lang.toLowerCase() === 'ar';
+            }) ||
             null
         );
     },
 
-    speakWithBrowser(text, expectedSessionId = null) {
-        const isStale = () =>
-            this.ttsCancelled ||
-            (expectedSessionId !== null && expectedSessionId !== this.voiceSessionId);
+    speakWithBrowser: function (text, expectedSessionId) {
+        const self = this;
+        const isStale = function () {
+            return (
+                self.ttsCancelled ||
+                (expectedSessionId !== null &&
+                    expectedSessionId !== undefined &&
+                    expectedSessionId !== self.voiceSessionId)
+            );
+        };
 
         if (!('speechSynthesis' in window) || isStale()) {
             return Promise.resolve();
@@ -951,25 +1207,25 @@ window.app = {
         const clean = this.cleanSpeechText(text);
         if (!clean) return Promise.resolve();
 
-        return new Promise(resolve => {
+        return new Promise(function (resolve) {
             let done = false;
             const safetyMs = Math.min(60000, Math.max(6000, clean.length * 160));
-            const safetyTimer = setTimeout(() => finish(), safetyMs);
 
-            const finish = () => {
+            const finish = function () {
                 if (done) return;
                 done = true;
                 clearTimeout(safetyTimer);
-                if (this._resolveSpeech === finish) this._resolveSpeech = null;
+                if (self._resolveSpeech === finish) self._resolveSpeech = null;
                 resolve();
             };
 
-            this._resolveSpeech = finish;
+            const safetyTimer = setTimeout(finish, safetyMs);
+            self._resolveSpeech = finish;
 
             try {
                 window.speechSynthesis.cancel();
                 const utter = new SpeechSynthesisUtterance(clean);
-                const arabicVoice = this.getArabicVoice();
+                const arabicVoice = self.getArabicVoice();
                 if (arabicVoice) {
                     utter.voice = arabicVoice;
                     utter.lang = arabicVoice.lang;
@@ -982,26 +1238,36 @@ window.app = {
                 utter.onerror = finish;
 
                 window.speechSynthesis.speak(utter);
-                window.speechSynthesis.resume?.();
-            } catch {
+                if (window.speechSynthesis.resume) {
+                    window.speechSynthesis.resume();
+                }
+            } catch (e) {
                 finish();
             }
         });
     },
 
-    async speak(text, expectedSessionId = null) {
+    speak: async function (text, expectedSessionId) {
         const clean = this.cleanSpeechText(text);
         if (!clean) return;
 
-        const isStale = () =>
-            this.ttsCancelled ||
-            (expectedSessionId !== null && expectedSessionId !== this.voiceSessionId);
+        const self = this;
+        const isStale = function () {
+            return (
+                self.ttsCancelled ||
+                (expectedSessionId !== null &&
+                    expectedSessionId !== undefined &&
+                    expectedSessionId !== self.voiceSessionId)
+            );
+        };
 
         this.ttsCancelled = false;
         this.setVoiceState('speaking');
 
         this.speakController = new AbortController();
-        const timeoutId = setTimeout(() => this.speakController?.abort(), 45000);
+        const timeoutId = setTimeout(function () {
+            if (self.speakController) self.speakController.abort();
+        }, 45000);
 
         try {
             const res = await fetch('/speak', {
@@ -1015,35 +1281,45 @@ window.app = {
             if (isStale()) return;
 
             if (res.ok) {
-                const data = await res.json();
+                const data = await res.json().catch(function () {
+                    return {};
+                });
                 const file =
                     data.fileName ||
                     (data.audioUrl ? data.audioUrl.split('/').pop() : null);
 
                 if (data.ok && file) {
-                    const played = await new Promise(resolve => {
+                    const played = await new Promise(function (resolve) {
                         let finished = false;
-                        const done = (ok) => {
+                        const done = function (ok) {
                             if (finished) return;
                             finished = true;
-                            this.audioPlayer.onended = null;
-                            this.audioPlayer.onerror = null;
-                            if (this._resolveAudio === done) this._resolveAudio = null;
+                            self.audioPlayer.onended = null;
+                            self.audioPlayer.onerror = null;
+                            if (self._resolveAudio === done) self._resolveAudio = null;
                             resolve(ok);
                         };
 
-                        this._resolveAudio = done;
-                        this.audioPlayer.src = '/uploads/' + file;
-                        this.audioPlayer.onended = () => done(true);
-                        this.audioPlayer.onerror = () => done(false);
-                        this.audioPlayer.play().catch(() => done(false));
+                        self._resolveAudio = done;
+                        self.audioPlayer.src = '/uploads/' + file;
+                        self.audioPlayer.onended = function () {
+                            done(true);
+                        };
+                        self.audioPlayer.onerror = function () {
+                            done(false);
+                        };
+                        self.audioPlayer.play().catch(function () {
+                            done(false);
+                        });
                     });
 
                     if (played || isStale()) return;
                 }
             } else {
-                const errText = await res.text().catch(() => '');
-                console.error(`Groq TTS failed (${res.status}):`, errText);
+                const errText = await res.text().catch(function () {
+                    return '';
+                });
+                console.error('Groq TTS failed (' + res.status + '):', errText);
             }
         } catch (err) {
             clearTimeout(timeoutId);
@@ -1059,8 +1335,30 @@ window.app = {
     },
 
     /* ================= CLEAR HISTORY ================= */
-    clearHistory() {
+    clearHistory: function () {
         if (!this.currentChatId) return;
+        const self = this;
+
+        const doDelete = function () {
+            delete self.chats[self.currentChatId];
+            ChatStore.save(self.chats);
+
+            const remaining = Object.keys(self.chats);
+            if (remaining.length === 0) {
+                self.createNewChat();
+            } else {
+                self.loadChat(remaining[remaining.length - 1]);
+            }
+
+            self.toggleSidebar(false);
+        };
+
+        if (typeof Swal === 'undefined') {
+            if (window.confirm('هل أنت متأكد من مسح المحادثة الحالية نهائياً؟')) {
+                doDelete();
+            }
+            return;
+        }
 
         Swal.fire({
             title: 'هل أنت متأكد؟',
@@ -1074,20 +1372,10 @@ window.app = {
             confirmButtonColor: '#ef4444',
             cancelButtonColor: '#374151',
             reverseButtons: true
-        }).then((result) => {
+        }).then(function (result) {
             if (!result.isConfirmed) return;
 
-            delete this.chats[this.currentChatId];
-            ChatStore.save(this.chats);
-
-            const remaining = Object.keys(this.chats);
-            if (remaining.length === 0) {
-                this.createNewChat();
-            } else {
-                this.loadChat(remaining[remaining.length - 1]);
-            }
-
-            this.toggleSidebar(false);
+            doDelete();
 
             Swal.fire({
                 title: 'تم الحذف بنجاح',
@@ -1101,27 +1389,27 @@ window.app = {
     },
 
     /* ================= SIDEBAR ================= */
-    toggleSidebar(show) {
+    toggleSidebar: function (show) {
         if (!ui.sidebar) return;
         if (show) {
             ui.sidebar.classList.remove('hidden');
-            ui.sidebarBackdrop?.classList.remove('hidden');
+            if (ui.sidebarBackdrop) ui.sidebarBackdrop.classList.remove('hidden');
         } else {
             ui.sidebar.classList.add('hidden');
-            ui.sidebarBackdrop?.classList.add('hidden');
+            if (ui.sidebarBackdrop) ui.sidebarBackdrop.classList.add('hidden');
         }
     },
 
     /* ================= STORAGE ================= */
-    createNewChat() {
+    createNewChat: function () {
         const id = 'chat_' + Date.now();
-        this.chats[id] = { id, name: 'محادثة جديدة', messages: [] };
+        this.chats[id] = { id: id, name: 'محادثة جديدة', messages: [] };
         ChatStore.save(this.chats);
         this.loadChat(id);
         this.toggleSidebar(false);
     },
 
-    loadChat(id) {
+    loadChat: function (id) {
         if (!this.chats[id]) return;
 
         this.currentChatId = id;
@@ -1130,77 +1418,103 @@ window.app = {
 
         if (this.chatHistory.length === 0) {
             this.renderEmptyPlaceholder();
-        } else {
+        } else if (ui.chatBody) {
             ui.chatBody.innerHTML = '';
-            this.chatHistory.forEach(m => this.append(m.content, m.role, false));
+            const self = this;
+            this.chatHistory.forEach(function (m) {
+                self.append(m.content, m.role, false);
+            });
             this.scrollToBottom();
         }
 
         this.renderChatList();
     },
 
-    renderChatList() {
+    renderChatList: function () {
+        if (!ui.chatList) return;
         ui.chatList.innerHTML = '';
+        const self = this;
 
         Object.values(this.chats)
             .reverse()
-            .forEach(chat => {
+            .forEach(function (chat) {
                 const div = document.createElement('div');
-                div.className = `chat-item ${chat.id === this.currentChatId ? 'active' : ''}`;
+                div.className = 'chat-item' + (chat.id === self.currentChatId ? ' active' : '');
                 div.textContent = chat.name;
-                div.onclick = () => {
-                    this.loadChat(chat.id);
-                    this.toggleSidebar(false);
+                div.onclick = function () {
+                    self.loadChat(chat.id);
+                    self.toggleSidebar(false);
                 };
                 ui.chatList.appendChild(div);
             });
     },
 
-    playWelcome() {
+    playWelcome: function () {
         const isVisited = localStorage.getItem('basira_visited');
         this.audioPlayer.src = isVisited
             ? '/uploads/welcome-back.mp3'
             : '/uploads/welcome-first.mp3';
         this.audioPlayer.volume = 1;
-        this.audioPlayer.play().catch(() => {});
+        this.audioPlayer.play().catch(function () {});
         localStorage.setItem('basira_visited', '1');
     },
 
-    playLocalAudio(url) {
+    playLocalAudio: function (url) {
         this.stopLocalAudio();
+        const self = this;
 
-        return new Promise((resolve) => {
+        return new Promise(function (resolve) {
             let finished = false;
-            const done = () => {
+            const audio = new Audio(url);
+
+            const done = function () {
                 if (finished) return;
                 finished = true;
-                if (this._resolveLocalAudio === done) this._resolveLocalAudio = null;
-                if (this.localAudio === audio) this.localAudio = null;
+                if (self._resolveLocalAudio === done) self._resolveLocalAudio = null;
+                if (self.localAudio === audio) self.localAudio = null;
                 resolve();
             };
 
-            const audio = new Audio(url);
-            this.localAudio = audio;
-            this._resolveLocalAudio = done;
+            self.localAudio = audio;
+            self._resolveLocalAudio = done;
             audio.onended = done;
             audio.onerror = done;
             audio.play().catch(done);
         });
     },
 
-    bindEvents() {
-        document.getElementById('change-vision-btn')
-            ?.addEventListener('click', () => this.changeVisionMode());
+    bindEvents: function () {
+        if (this._eventsBound) return;
+        this._eventsBound = true;
 
-        ui.fileInput.addEventListener('change', e => this.handleFileSelect(e));
-        ui.input.addEventListener('input', () => this.autoResize());
-        ui.input.addEventListener('keydown', e => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                this.handleSend();
-            }
-        });
+        const self = this;
+        const changeBtn = document.getElementById('change-vision-btn');
+        if (changeBtn) {
+            changeBtn.addEventListener('click', function () {
+                self.changeVisionMode();
+            });
+        }
+
+        if (ui.fileInput) {
+            ui.fileInput.addEventListener('change', function (e) {
+                self.handleFileSelect(e);
+            });
+        }
+
+        if (ui.input) {
+            ui.input.addEventListener('input', function () {
+                self.autoResize();
+            });
+            ui.input.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    self.handleSend();
+                }
+            });
+        }
     }
 };
 
-document.addEventListener('DOMContentLoaded', () => window.app.init());
+document.addEventListener('DOMContentLoaded', function () {
+    window.app.init();
+});
