@@ -54,9 +54,17 @@ window.app = {
     currentMode: null,
     isSending: false,
     audioPlayer: new Audio(),
+    localAudio: null,
+    cameraStream: null,
     abortController: null,
+    blindAbortController: null,
     speakController: null,
+    restartTimer: null,
+    voiceSessionId: 0,
     ttsCancelled: false,
+    _resolveAudio: null,
+    _resolveLocalAudio: null,
+    _resolveSpeech: null,
 
     /* ================= INIT ================= */
     init() {
@@ -92,14 +100,84 @@ window.app = {
         if (!ui.blindStatus) return;
 
         const map = {
-            idle: '🎙️ أتكلم...',
-            recording: '🎙️ أتكلم...',
-            thinking: '🤖 جاري التفكير...',
-            speaking: '🔊 جاري النطق...'
+            idle: 'اضغط للتحدث...',
+            preparing: 'جاري الاستعداد...',
+            recording: '🎙️ أتكلم... (اضغط للإرسال)',
+            thinking: '🤖 جاري التفكير... (اضغط للمقاطعة)',
+            speaking: '🔊 جاري النطق... (اضغط للمقاطعة)'
         };
         ui.blindStatus.textContent = map[state] || '';
     },
 
+    /* ================= MIC TAP (INTERRUPT / SEND / START) ================= */
+    handleMicTap() {
+        if (voiceState === 'recording') {
+            this.stopRecording(false);
+            return;
+        }
+
+        if (
+            voiceState === 'thinking' ||
+            voiceState === 'speaking' ||
+            voiceState === 'preparing'
+        ) {
+            this.interruptVoice();
+            this.startRecording();
+            return;
+        }
+
+        this.startRecording();
+    },
+
+    interruptVoice() {
+        this.voiceSessionId++;
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+
+        if (this.blindAbortController) {
+            this.blindAbortController.abort();
+            this.blindAbortController = null;
+        }
+
+        this.stopAllAudio();
+        this.stopCamera();
+
+        if (mediaRecorder) {
+            mediaRecorder.onstop = null;
+            if (mediaRecorder.state === 'recording') {
+                try {
+                    mediaRecorder.stop();
+                } catch {}
+            }
+        }
+
+        recordingStream?.getTracks().forEach(t => t.stop());
+        recordingStream = null;
+
+        if (audioContext && audioContext.state !== 'closed') {
+            audioContext.close().catch(() => {});
+        }
+        audioContext = null;
+
+        emptyTranscriptCount = 0;
+        voiceState = 'idle';
+        navigator.vibrate?.(40);
+    },
+
+    stopCamera() {
+        if (this.cameraStream) {
+            this.cameraStream.getTracks().forEach(t => t.stop());
+            this.cameraStream = null;
+        }
+        if (ui.video) {
+            ui.video.srcObject = null;
+            ui.video.classList.add('hidden');
+        }
+    },
+
+    /* ================= PUTER: EYES ONLY (RAW VISUAL FACTS) ================= */
     extractPuterText(ai) {
         const content = ai?.message?.content;
         if (typeof content === 'string') return content;
@@ -112,8 +190,20 @@ window.app = {
         return typeof ai === 'string' ? ai : '';
     },
 
-    /* ================= CAMERA FUNCTION ================= */
-    async captureAndDescribe() {
+    async extractImageFacts(imageData) {
+        const ai = await puter.ai.chat(
+            `صف ما تراه في الصورة كبيانات خام فقط في سطرين قصيرين:
+- الأشياء الرئيسية ومكانها واتجاهها
+- الألوان الأساسية وأي نص واضح
+- أي خطر فعلي واضح فقط (إن وُجد)
+ممنوع النصائح أو المقدمات أو التخمين أو ذكر الانعكاسات أو الإضاءة أو عبارة لا توجد مخاطر.`,
+            imageData
+        );
+        return this.extractPuterText(ai);
+    },
+
+    /* ================= CAMERA -> PUTER (EYES) -> GROQ (BRAIN) ================= */
+    async captureAndDescribe(userQuestion, sessionId, historyBefore = []) {
         if (!ui.video) return;
 
         try {
@@ -123,40 +213,90 @@ window.app = {
                 video: { facingMode: 'environment' }
             });
 
+            if (sessionId !== this.voiceSessionId) {
+                stream.getTracks().forEach(t => t.stop());
+                return;
+            }
+
+            this.cameraStream = stream;
             ui.video.classList.remove('hidden');
             ui.video.srcObject = stream;
 
-            await new Promise(r => setTimeout(r, 900));
+            await new Promise(resolve => {
+                if (ui.video.readyState >= 2) return resolve();
+                const timer = setTimeout(resolve, 1500);
+                ui.video.onloadedmetadata = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+            });
+            await new Promise(r => setTimeout(r, 600));
+
+            if (sessionId !== this.voiceSessionId) {
+                this.stopCamera();
+                return;
+            }
 
             const canvas = document.createElement('canvas');
             canvas.width = ui.video.videoWidth || 640;
             canvas.height = ui.video.videoHeight || 480;
             canvas.getContext('2d').drawImage(ui.video, 0, 0);
 
-            stream.getTracks().forEach(t => t.stop());
-            ui.video.classList.add('hidden');
+            this.stopCamera();
 
-            const imageData = canvas.toDataURL('image/jpeg', 0.85);
+            const imageData = canvas.toDataURL('image/jpeg', 0.8);
 
-            const ai = await puter.ai.chat(
-                `أنت مساعد متخصص للمكفوفين.
-اشرح المشهد بتفصيل واضح وعملي.
-اذكر الأشخاص، الأشياء، الألوان، الاتجاهات، المسافات، وأي مخاطر محتملة.`,
-                imageData
-            );
+            this.playLocalAudio('/uploads/thinking.mp3');
 
-            const reply = this.extractPuterText(ai) || 'لم أتمكن من وصف المشهد.';
-            lastVisionContext = reply;
+            // 1. Puter يقرأ الصورة كبيانات خام فقط
+            const rawDescription = await this.extractImageFacts(imageData);
+            if (sessionId !== this.voiceSessionId) return;
+
+            lastVisionContext = rawDescription || null;
+
+            // 2. Groq هو اللي بيفكر ويصيغ الرد المختصر للكفيف
+            this.blindAbortController = new AbortController();
+            const chatRes = await fetch('/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: this.blindAbortController.signal,
+                body: JSON.stringify({
+                    message: userQuestion || 'إيش موجود قدامي؟',
+                    history: historyBefore,
+                    visionContext: lastVisionContext,
+                    mode: 'blind'
+                })
+            });
+
+            if (sessionId !== this.voiceSessionId) return;
+
+            const chatData = await chatRes.json();
+            const reply = chatData.reply || 'لم أستطع تحليل المشهد.';
 
             this.append(reply, 'bot');
-            await this.speak(reply);
+            this.stopLocalAudio();
+
+            await this.playLocalAudio('/uploads/speaking.mp3');
+            if (sessionId !== this.voiceSessionId) return;
+
+            await this.speak(reply, sessionId);
+            if (sessionId !== this.voiceSessionId) return;
 
             this.setVoiceState('idle');
-            setTimeout(() => this.startRecording(), 600);
+            this.restartTimer = setTimeout(() => {
+                if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
+                    this.startRecording();
+                }
+            }, 600);
         } catch (err) {
+            this.stopCamera();
+            if (err.name === 'AbortError' || sessionId !== this.voiceSessionId) return;
+
             console.error(err);
-            await this.speak('لم أتمكن من فتح الكاميرا.');
-            this.setVoiceState('idle');
+            await this.speak('لم أتمكن من فتح الكاميرا أو وصف المشهد.', sessionId);
+            if (sessionId === this.voiceSessionId) {
+                this.setVoiceState('idle');
+            }
         }
     },
 
@@ -231,7 +371,7 @@ window.app = {
     },
 
     async initBlind() {
-        this.stopAllAudio();
+        this.interruptVoice();
 
         ui.gate.classList.add('hidden');
         ui.blind.classList.remove('hidden');
@@ -245,13 +385,18 @@ window.app = {
         }
         this.loadChat(id);
 
-        ui.blindStatus.textContent = 'جاري الاستعداد...';
+        const sessionId = ++this.voiceSessionId;
+        this.setVoiceState('preparing');
+
         await this.playLocalAudio('/uploads/listening.mp3');
+        if (sessionId !== this.voiceSessionId) return;
+
+        voiceState = 'idle';
         this.startRecording();
     },
 
     backToGate() {
-        this.stopAllAudio();
+        this.interruptVoice();
 
         if (this.currentMode === 'blind') {
             window.location.reload();
@@ -268,7 +413,7 @@ window.app = {
         this.currentMode = null;
     },
 
-    /* ================= CHAT ================= */
+    /* ================= CHAT (ALL THINKING THROUGH GROQ) ================= */
     async handleSend() {
         const text = ui.input.value.trim();
         if ((!text && !selectedFile) || this.isSending) return;
@@ -279,39 +424,26 @@ window.app = {
         ui.input.value = '';
         this.autoResize();
 
+        const activeMode = this.currentMode || 'vision';
+        const historyBefore = [...this.chatHistory];
+
         try {
-            let reply = '';
+            let finalMessage = text;
 
-            /* ===== 1. IMAGE FILE (PUTER VISION) ===== */
+            /* ===== 1. IMAGE FILE (PUTER EYES -> GROQ BRAIN) ===== */
             if (selectedFile && selectedFile.type.startsWith('image/')) {
-                const fileToProcess = selectedFile;
-                const base64 = await this.fileToBase64(fileToProcess);
-
+                const base64 = await this.fileToBase64(selectedFile);
                 if (text) this.append(text, 'user');
                 this.append(base64, 'user');
                 this.clearFile();
                 this.showTyping();
 
-                const prompt = text
-                    ? `أجب على سؤال المستخدم بناءً على الصورة:\n${text}`
-                    : `أنت مساعد متخصص للمكفوفين. اشرح المشهد بتفصيل واضح واذكر الأشياء والألوان والاتجاهات.`;
-
-                const ai = await puter.ai.chat(prompt, base64);
-                reply = this.extractPuterText(ai) || 'لم أتمكن من تحليل الصورة.';
-                lastVisionContext = reply;
-
-                this.hideTyping();
-                this.append(reply, 'bot');
-
-                if (this.currentMode === 'blind') {
-                    await this.speak(reply);
-                }
-                return;
+                const rawDescription = await this.extractImageFacts(base64);
+                lastVisionContext = rawDescription || null;
+                finalMessage = text || 'إيش موجود في الصورة باختصار؟';
             }
-
             /* ===== 2. DOCUMENT / TEXT FILE (BACKEND /upload-file) ===== */
-            let finalMessage = text;
-            if (selectedFile) {
+            else if (selectedFile) {
                 const fileToUpload = selectedFile;
                 this.clearFile();
 
@@ -336,13 +468,14 @@ window.app = {
                     return;
                 }
 
-                finalMessage = `${text || 'لخّص واشرح هذا الملف:'}\n\nمحتوى الملف (${fileToUpload.name}):\n${uploadData.content}`;
-            } else {
+                finalMessage = `${text || 'لخّص هذا الملف باختصار:'}\n\nمحتوى الملف (${fileToUpload.name}):\n${uploadData.content}`;
+            }
+            /* ===== 3. PLAIN TEXT ===== */
+            else {
                 this.append(text, 'user');
                 this.showTyping();
             }
 
-            /* ===== 3. TEXT CHAT (BACKEND /chat -> GROQ) ===== */
             this.abortController = new AbortController();
 
             const res = await fetch('/chat', {
@@ -351,18 +484,19 @@ window.app = {
                 signal: this.abortController.signal,
                 body: JSON.stringify({
                     message: finalMessage,
-                    history: this.chatHistory.slice(0, -1),
-                    visionContext: lastVisionContext || null
+                    history: historyBefore,
+                    visionContext: lastVisionContext || null,
+                    mode: activeMode
                 })
             });
 
             const data = await res.json();
-            reply = data.reply || data.error || '❌ حدث خطأ غير متوقع.';
+            const reply = data.reply || data.error || '❌ حدث خطأ غير متوقع.';
 
             this.hideTyping();
             this.append(reply, 'bot');
 
-            if (this.currentMode === 'blind') {
+            if (activeMode === 'blind') {
                 await this.speak(reply);
             }
         } catch (err) {
@@ -396,6 +530,7 @@ window.app = {
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;')
+                .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
                 .replace(/\n/g, '<br>');
             div.innerHTML = safeText;
         }
@@ -470,19 +605,48 @@ window.app = {
         }
     },
 
+    stopLocalAudio() {
+        if (this.localAudio) {
+            this.localAudio.onended = null;
+            this.localAudio.onerror = null;
+            this.localAudio.pause();
+            this.localAudio.currentTime = 0;
+            this.localAudio = null;
+        }
+        if (this._resolveLocalAudio) {
+            const done = this._resolveLocalAudio;
+            this._resolveLocalAudio = null;
+            done();
+        }
+    },
+
     stopAllAudio() {
         this.ttsCancelled = true;
+
         if (this.speakController) {
             this.speakController.abort();
             this.speakController = null;
         }
+
+        this.stopLocalAudio();
+
         this.audioPlayer.onended = null;
         this.audioPlayer.onerror = null;
         this.audioPlayer.pause();
         this.audioPlayer.currentTime = 0;
+        if (this._resolveAudio) {
+            const done = this._resolveAudio;
+            this._resolveAudio = null;
+            done(false);
+        }
 
         if ('speechSynthesis' in window) {
             window.speechSynthesis.cancel();
+        }
+        if (this._resolveSpeech) {
+            const done = this._resolveSpeech;
+            this._resolveSpeech = null;
+            done();
         }
     },
 
@@ -522,8 +686,18 @@ window.app = {
         if (voiceState !== 'idle') return;
         if (!navigator.mediaDevices?.getUserMedia) return;
 
+        const sessionId = ++this.voiceSessionId;
+        this.setVoiceState('preparing');
+
         try {
-            recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+            if (sessionId !== this.voiceSessionId) {
+                stream.getTracks().forEach(t => t.stop());
+                return;
+            }
+
+            recordingStream = stream;
             mediaRecorder = new MediaRecorder(recordingStream);
             audioChunks = [];
 
@@ -544,7 +718,7 @@ window.app = {
             let hasStartedSpeaking = false;
 
             const checkSilence = () => {
-                if (voiceState !== 'recording') return;
+                if (voiceState !== 'recording' || sessionId !== this.voiceSessionId) return;
 
                 analyser.getByteFrequencyData(dataArray);
                 const volume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
@@ -566,7 +740,7 @@ window.app = {
                     silenceTimer = null;
                 }
 
-                if (mediaRecorder?.state === 'recording') {
+                if (mediaRecorder?.state === 'recording' && sessionId === this.voiceSessionId) {
                     requestAnimationFrame(checkSilence);
                 }
             };
@@ -574,7 +748,9 @@ window.app = {
             checkSilence();
         } catch (err) {
             console.error(err);
-            voiceState = 'idle';
+            if (sessionId === this.voiceSessionId) {
+                voiceState = 'idle';
+            }
         }
     },
 
@@ -582,6 +758,7 @@ window.app = {
         if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
         if (voiceState !== 'recording') return;
 
+        const sessionId = this.voiceSessionId;
         this.setVoiceState('thinking');
         clearTimeout(silenceTimer);
         silenceTimer = null;
@@ -596,17 +773,29 @@ window.app = {
 
             ui.blindStatus.textContent = 'لم يتم سماع شيء...';
             await this.playLocalAudio('/uploads/silence_exit.mp3');
-            this.backToGate();
+            if (sessionId === this.voiceSessionId) {
+                this.backToGate();
+            }
             return;
         }
 
         mediaRecorder.onstop = async () => {
+            if (sessionId !== this.voiceSessionId) return;
+
             const blob = new Blob(audioChunks, { type: 'audio/webm' });
             const form = new FormData();
             form.append('audio', blob, 'voice.webm');
 
+            this.blindAbortController = new AbortController();
+
             try {
-                const res = await fetch('/transcribe', { method: 'POST', body: form });
+                const res = await fetch('/transcribe', {
+                    method: 'POST',
+                    body: form,
+                    signal: this.blindAbortController.signal
+                });
+                if (sessionId !== this.voiceSessionId) return;
+
                 const data = await res.json();
 
                 const rawText = data.text || '';
@@ -623,56 +812,81 @@ window.app = {
 
                 if (isHallucination) {
                     emptyTranscriptCount++;
-                    voiceState = 'idle';
                     if (emptyTranscriptCount < MAX_EMPTY_TRANSCRIPTS) {
                         ui.blindStatus.textContent = 'لم أسمع بوضوح...';
                         await this.playLocalAudio('/uploads/repeat.mp3');
+                        if (sessionId !== this.voiceSessionId) return;
+                        voiceState = 'idle';
                         return this.startRecording();
                     }
                     emptyTranscriptCount = 0;
                     ui.blindStatus.textContent = 'لم أتمكن من سماعك...';
                     await this.playLocalAudio('/uploads/silence_exit.mp3');
-                    this.backToGate();
+                    if (sessionId === this.voiceSessionId) {
+                        this.backToGate();
+                    }
                     return;
                 }
 
                 emptyTranscriptCount = 0;
                 const userText = rawText.trim();
+                const historyBefore = [...this.chatHistory];
                 this.append(userText, 'user');
 
                 const lower = userText.toLowerCase();
-                if (/افتح.*كاميرا|شغل.*كاميرا|صور|صوّر|شوف قدامي/.test(lower)) {
-                    await this.captureAndDescribe();
+                if (/افتح.*كاميرا|شغل.*كاميرا|افتحلي.*كاميرا|صوّر|صورلي|شوف.*قدامي|وش.*قدامي|إيش.*قدامي|ايش.*قدامي|تشوف.*في الكاميرا|تشوف.*بالكاميرا/.test(lower)) {
+                    await this.captureAndDescribe(userText, sessionId, historyBefore);
                     return;
                 }
 
-                ui.blindStatus.textContent = 'جاري التفكير...';
-                await this.playLocalAudio('/uploads/thinking.mp3');
+                ui.blindStatus.textContent = 'جاري التفكير... (اضغط للمقاطعة)';
+                this.playLocalAudio('/uploads/thinking.mp3');
 
                 const chatRes = await fetch('/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
+                    signal: this.blindAbortController.signal,
                     body: JSON.stringify({
                         message: userText,
-                        history: this.chatHistory.slice(0, -1),
-                        visionContext: lastVisionContext || null
+                        history: historyBefore,
+                        visionContext: lastVisionContext || null,
+                        mode: 'blind'
                     })
                 });
+                if (sessionId !== this.voiceSessionId) return;
 
                 const chatData = await chatRes.json();
                 const reply = chatData.reply || 'حدث خطأ أثناء معالجة الرد.';
                 this.append(reply, 'bot');
 
-                ui.blindStatus.textContent = 'يتم النطق...';
+                this.stopLocalAudio();
+                ui.blindStatus.textContent = 'يتم النطق... (اضغط للمقاطعة)';
                 await this.playLocalAudio('/uploads/speaking.mp3');
-                await this.speak(reply);
+                if (sessionId !== this.voiceSessionId) return;
+
+                await this.speak(reply, sessionId);
+                if (sessionId !== this.voiceSessionId) return;
 
                 this.setVoiceState('idle');
-                setTimeout(() => this.startRecording(), 600);
+                this.restartTimer = setTimeout(() => {
+                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
+                        this.startRecording();
+                    }
+                }, 600);
             } catch (err) {
+                if (err.name === 'AbortError' || sessionId !== this.voiceSessionId) return;
+
                 console.error(err);
                 this.setVoiceState('idle');
-                setTimeout(() => this.startRecording(), 1500);
+                this.restartTimer = setTimeout(() => {
+                    if (sessionId === this.voiceSessionId && this.currentMode === 'blind') {
+                        this.startRecording();
+                    }
+                }, 1500);
+            } finally {
+                if (sessionId === this.voiceSessionId) {
+                    this.blindAbortController = null;
+                }
             }
         };
 
@@ -686,7 +900,7 @@ window.app = {
     /* ================= TTS (GROQ TTS + BROWSER FALLBACK) ================= */
     cleanSpeechText(text) {
         return String(text || '')
-            .replace(/[#*_~`>]/g, '')
+            .replace(/[#*_~`>|]/g, '')
             .replace(/^\s*[-–—•]+\s+/gm, '')
             .replace(/\p{Extended_Pictographic}/gu, '')
             .replace(/\s+/g, ' ')
@@ -705,8 +919,12 @@ window.app = {
         );
     },
 
-    speakWithBrowser(text) {
-        if (!('speechSynthesis' in window) || this.ttsCancelled) {
+    speakWithBrowser(text, expectedSessionId = null) {
+        const isStale = () =>
+            this.ttsCancelled ||
+            (expectedSessionId !== null && expectedSessionId !== this.voiceSessionId);
+
+        if (!('speechSynthesis' in window) || isStale()) {
             return Promise.resolve();
         }
 
@@ -722,8 +940,11 @@ window.app = {
                 if (done) return;
                 done = true;
                 clearTimeout(safetyTimer);
+                if (this._resolveSpeech === finish) this._resolveSpeech = null;
                 resolve();
             };
+
+            this._resolveSpeech = finish;
 
             try {
                 window.speechSynthesis.cancel();
@@ -748,14 +969,17 @@ window.app = {
         });
     },
 
-    async speak(text) {
+    async speak(text, expectedSessionId = null) {
         const clean = this.cleanSpeechText(text);
         if (!clean) return;
+
+        const isStale = () =>
+            this.ttsCancelled ||
+            (expectedSessionId !== null && expectedSessionId !== this.voiceSessionId);
 
         this.ttsCancelled = false;
         this.setVoiceState('speaking');
 
-        // 1. المحاولة الأساسية: صوت Groq من السيرفر (/speak)
         this.speakController = new AbortController();
         const timeoutId = setTimeout(() => this.speakController?.abort(), 45000);
 
@@ -768,8 +992,7 @@ window.app = {
             });
 
             clearTimeout(timeoutId);
-
-            if (this.ttsCancelled) return;
+            if (isStale()) return;
 
             if (res.ok) {
                 const data = await res.json();
@@ -785,16 +1008,18 @@ window.app = {
                             finished = true;
                             this.audioPlayer.onended = null;
                             this.audioPlayer.onerror = null;
+                            if (this._resolveAudio === done) this._resolveAudio = null;
                             resolve(ok);
                         };
 
+                        this._resolveAudio = done;
                         this.audioPlayer.src = '/uploads/' + file;
                         this.audioPlayer.onended = () => done(true);
                         this.audioPlayer.onerror = () => done(false);
                         this.audioPlayer.play().catch(() => done(false));
                     });
 
-                    if (played || this.ttsCancelled) return;
+                    if (played || isStale()) return;
                 }
             } else {
                 const errText = await res.text().catch(() => '');
@@ -802,15 +1027,15 @@ window.app = {
             }
         } catch (err) {
             clearTimeout(timeoutId);
-            if (this.ttsCancelled) return;
+            if (isStale()) return;
             console.error('Groq TTS request error, falling back to browser speech:', err.message);
         } finally {
             clearTimeout(timeoutId);
             this.speakController = null;
         }
 
-        // 2. بديل طوارئ فقط لو صوت Groq رجّع خطأ أو تعذّر تشغيله
-        await this.speakWithBrowser(clean);
+        if (isStale()) return;
+        await this.speakWithBrowser(clean, expectedSessionId);
     },
 
     /* ================= CLEAR HISTORY ================= */
@@ -921,11 +1146,24 @@ window.app = {
     },
 
     playLocalAudio(url) {
+        this.stopLocalAudio();
+
         return new Promise((resolve) => {
+            let finished = false;
+            const done = () => {
+                if (finished) return;
+                finished = true;
+                if (this._resolveLocalAudio === done) this._resolveLocalAudio = null;
+                if (this.localAudio === audio) this.localAudio = null;
+                resolve();
+            };
+
             const audio = new Audio(url);
-            audio.onended = () => resolve();
-            audio.onerror = () => resolve();
-            audio.play().catch(() => resolve());
+            this.localAudio = audio;
+            this._resolveLocalAudio = done;
+            audio.onended = done;
+            audio.onerror = done;
+            audio.play().catch(done);
         });
     },
 
