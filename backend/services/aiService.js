@@ -1,4 +1,3 @@
-const { execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const Groq = require('groq-sdk');
@@ -79,7 +78,6 @@ async function getChatResponse(message, history = [], visionContext = null) {
 `.trim();
 
         const optimizedHistory = optimizeHistory(history);
-
         const messages = [{ role: 'system', content: systemPrompt }];
 
         if (visionContext) {
@@ -91,17 +89,16 @@ async function getChatResponse(message, history = [], visionContext = null) {
 
         messages.push(...optimizedHistory);
 
-        // منع تكرار آخر رسالة لو وصلت بالخطأ في الـ history
         const lastMsg = messages[messages.length - 1];
         if (!(lastMsg && lastMsg.role === 'user' && lastMsg.content === safeMessage)) {
             messages.push({ role: 'user', content: safeMessage });
         }
 
         const completion = await groq.chat.completions.create({
-            model: 'openai/gpt-oss-120b',
+            model: process.env.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b',
             messages,
             temperature: 0.7,
-            max_tokens: 1024
+            max_tokens: 2048
         });
 
         return (
@@ -115,42 +112,168 @@ async function getChatResponse(message, history = [], visionContext = null) {
 }
 
 /* =======================================================
-   TTS - EDGE TTS
+   TTS - GROQ (ORPHEUS ARABIC SAUDI)
 ======================================================= */
-async function generateSpeech(text) {
-    return new Promise((resolve, reject) => {
-        const uploadsDir = path.join(__dirname, '../../uploads');
-        if (!fs.existsSync(uploadsDir)) {
-            fs.mkdirSync(uploadsDir, { recursive: true });
+function cleanTextForTTS(text) {
+    return String(text || '')
+        .replace(/[#*_~`>]/g, '')
+        .replace(/^\s*[-–—•]+\s+/gm, '')
+        .replace(/\p{Extended_Pictographic}/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 1200);
+}
+
+function splitTextForTTS(text, maxLen = 180) {
+    const chunks = [];
+    let remaining = text.trim();
+
+    while (remaining.length > maxLen) {
+        const slice = remaining.slice(0, maxLen);
+        let splitAt = Math.max(
+            slice.lastIndexOf('.'),
+            slice.lastIndexOf('؟'),
+            slice.lastIndexOf('!'),
+            slice.lastIndexOf('،'),
+            slice.lastIndexOf(','),
+            slice.lastIndexOf('؛'),
+            slice.lastIndexOf(' ')
+        );
+
+        splitAt = splitAt > 0 ? splitAt + 1 : maxLen;
+
+        const part = remaining.slice(0, splitAt).trim();
+        if (part) chunks.push(part);
+        remaining = remaining.slice(splitAt).trim();
+    }
+
+    if (remaining) chunks.push(remaining);
+    return chunks;
+}
+
+function parseWavDataChunk(buf) {
+    if (buf.length < 44) return null;
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+        return null;
+    }
+
+    let offset = 12;
+    while (offset + 8 <= buf.length) {
+        const id = buf.toString('ascii', offset, offset + 4);
+        const size = buf.readUInt32LE(offset + 4);
+        const dataStart = offset + 8;
+
+        if (id === 'data') {
+            const available = Math.max(0, buf.length - dataStart);
+            const dataLength = size > 0 && size <= available ? size : available;
+            return {
+                sizeOffset: offset + 4,
+                dataStart,
+                data: buf.subarray(dataStart, dataStart + dataLength)
+            };
         }
 
-        const fileName = `speech-${Date.now()}.mp3`;
-        const outputPath = path.join(uploadsDir, fileName);
+        if (size === 0xFFFFFFFF) break;
+        offset = dataStart + size + (size % 2);
+    }
 
-        const cleanText = String(text || '')
-            .replace(/[#*_~`>]/g, '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 1200);
+    return null;
+}
 
-        if (!cleanText) return reject(new Error('Empty text for TTS'));
+function concatWavBuffers(buffers) {
+    if (buffers.length === 1) return buffers[0];
 
-        const args = [
-            '--voice', 'ar-EG-ShakirNeural',
-            '--text', cleanText,
-            '--rate=-5%',
-            '--pitch=+0Hz',
-            '--write-media', outputPath
-        ];
+    const parsed = buffers.map(parseWavDataChunk);
+    if (parsed.some(p => !p)) {
+        return buffers[0];
+    }
 
-        execFile('edge-tts', args, (error, _, stderr) => {
-            if (error) {
-                console.error('❌ TTS Error:', stderr || error.message);
-                return reject(error);
-            }
-            resolve(fileName);
-        });
+    const header = Buffer.from(buffers[0].subarray(0, parsed[0].dataStart));
+    const allData = Buffer.concat(parsed.map(p => p.data));
+
+    const out = Buffer.concat([header, allData]);
+    out.writeUInt32LE(out.length - 8, 4);
+    out.writeUInt32LE(allData.length, parsed[0].sizeOffset);
+    return out;
+}
+
+async function requestGroqSpeechChunk(input, model, voice, responseFormat) {
+    const res = await fetch('https://api.groq.com/openai/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+            Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+            model,
+            input,
+            voice,
+            response_format: responseFormat
+        }),
+        signal: AbortSignal.timeout(15000)
     });
+
+    if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`Groq TTS ${res.status}: ${errBody}`);
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (!buffer.length) {
+        throw new Error('Groq TTS returned empty audio');
+    }
+
+    return { buffer, contentType };
+}
+
+async function generateSpeech(text) {
+    if (!process.env.GROQ_API_KEY) {
+        throw new Error('Missing GROQ_API_KEY for Groq TTS');
+    }
+
+    const uploadsDir = path.join(__dirname, '../../uploads');
+    if (!fs.existsSync(uploadsDir)) {
+        fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+
+    const cleanText = cleanTextForTTS(text);
+    if (!cleanText) {
+        throw new Error('Empty text for TTS');
+    }
+
+    const model = process.env.GROQ_TTS_MODEL || 'canopylabs/orpheus-arabic-saudi';
+    const voice = process.env.GROQ_TTS_VOICE || 'fahad';
+    const responseFormat = process.env.GROQ_TTS_FORMAT || 'wav';
+
+    const chunks = splitTextForTTS(cleanText, 180);
+    const buffers = [];
+    let detectedType = '';
+
+    for (const chunk of chunks) {
+        const { buffer, contentType } = await requestGroqSpeechChunk(
+            chunk,
+            model,
+            voice,
+            responseFormat
+        );
+        buffers.push(buffer);
+        if (!detectedType) detectedType = contentType;
+    }
+
+    const isMp3 =
+        detectedType.includes('mpeg') ||
+        detectedType.includes('mp3') ||
+        (!detectedType && responseFormat === 'mp3');
+
+    const ext = isMp3 ? 'mp3' : 'wav';
+    const finalBuffer = isMp3 ? Buffer.concat(buffers) : concatWavBuffers(buffers);
+
+    const fileName = `speech-${Date.now()}.${ext}`;
+    const outputPath = path.join(uploadsDir, fileName);
+    fs.writeFileSync(outputPath, finalBuffer);
+
+    return fileName;
 }
 
 module.exports = {
