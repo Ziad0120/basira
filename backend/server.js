@@ -3,24 +3,26 @@ const multer = require('multer');
 const path = require('path');
 const dotenv = require('dotenv');
 const fs = require('fs');
+const pdfParse = require('pdf-parse');
+const mammoth = require('mammoth');
 
-const pdfParse = require("pdf-parse");
-const mammoth = require("mammoth");
-const { transcribeAudio, generateSpeech } = require('./services/aiService');
+dotenv.config({ path: path.resolve(__dirname, '.env') });
 
-dotenv.config();
+const {
+    transcribeAudio,
+    getChatResponse,
+    generateSpeech
+} = require('./services/aiService');
+
 const app = express();
 
 // =============================
-// CONFIG
+// CONFIG & DIRS
 // =============================
 const UPLOADS_DIR = path.join(__dirname, '../uploads');
 const FRONTEND_DIR = path.join(__dirname, '../frontend');
 const PORT = process.env.PORT || 3000;
 
-// =============================
-// INIT DIRS
-// =============================
 if (!fs.existsSync(UPLOADS_DIR)) {
     fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
@@ -39,14 +41,21 @@ app.use('/uploads', express.static(UPLOADS_DIR));
 const storage = multer.diskStorage({
     destination: (_, __, cb) => cb(null, UPLOADS_DIR),
     filename: (_, file, cb) => {
-        const safeName = file.originalname.replace(/\s+/g, '_');
-        cb(null, `${Date.now()}-${safeName}`);
+        const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+        cb(null, `tmp-${Date.now()}-${safeName}`);
     }
 });
 
 const upload = multer({
     storage,
     limits: { fileSize: 25 * 1024 * 1024 }
+});
+
+// =============================
+// HEALTH CHECK (FOR RENDER)
+// =============================
+app.get('/health', (_, res) => {
+    res.json({ ok: true, status: 'running' });
 });
 
 // =============================
@@ -59,11 +68,9 @@ app.post('/transcribe', upload.single('audio'), async (req, res) => {
         }
 
         const text = await transcribeAudio(req.file.path);
-
         res.json({ ok: true, text });
-
     } catch (err) {
-        console.error("STT Route Error:", err.message);
+        console.error('STT Route Error:', err.message);
         res.status(500).json({ ok: false, error: 'STT failed' });
     }
 });
@@ -79,14 +86,13 @@ app.post('/speak', async (req, res) => {
         }
 
         const fileName = await generateSpeech(text);
-
         res.json({
             ok: true,
+            fileName,
             audioUrl: `/uploads/${fileName}`
         });
-
     } catch (err) {
-        console.error("TTS Route Error:", err.message);
+        console.error('TTS Route Error:', err.message);
         res.status(500).json({ ok: false, error: 'TTS failed' });
     }
 });
@@ -95,56 +101,70 @@ app.post('/speak', async (req, res) => {
 // FILE UPLOAD ROUTE
 // =============================
 app.post('/upload-file', upload.single('file'), async (req, res) => {
-
     if (!req.file) {
-        return res.json({ ok: false, error: "لا يوجد ملف" });
+        return res.status(400).json({ ok: false, error: 'لا يوجد ملف' });
     }
 
+    const filePath = req.file.path;
     const ext = path.extname(req.file.originalname).toLowerCase();
-    let content = "";
+    let content = '';
 
     try {
-
-        // 📄 ملفات نصية
         const textTypes = [
-            '.txt','.md','.js','.json','.html','.css','.csv',
-            '.xml','.py','.java','.c','.cpp','.ts','.jsx','.tsx'
+            '.txt', '.md', '.js', '.json', '.html', '.css', '.csv',
+            '.xml', '.py', '.java', '.c', '.cpp', '.ts', '.jsx', '.tsx'
         ];
 
         if (textTypes.includes(ext)) {
-            content = fs.readFileSync(req.file.path, "utf8");
-        }
-
-        // 📕 PDF
-        else if (ext === '.pdf') {
-            const dataBuffer = fs.readFileSync(req.file.path);
+            content = fs.readFileSync(filePath, 'utf8');
+        } else if (ext === '.pdf') {
+            const dataBuffer = fs.readFileSync(filePath);
             const pdfData = await pdfParse(dataBuffer);
             content = pdfData.text;
-        }
-
-        // 📘 DOCX
-        else if (ext === '.docx') {
-            const result = await mammoth.extractRawText({ path: req.file.path });
+        } else if (ext === '.docx') {
+            const result = await mammoth.extractRawText({ path: filePath });
             content = result.value;
+        } else {
+            return res.json({ ok: false, error: 'نوع الملف غير مدعوم' });
         }
 
-     
-        else {
-            fs.unlinkSync(req.file.path);
-            return res.json({ ok: false, error: "نوع الملف غير مدعوم" });
-        }
-
-        fs.unlinkSync(req.file.path);
-
-        res.json({ ok: true, content });
-
+        res.json({ ok: true, content: content.slice(0, 6000) });
     } catch (err) {
-        console.error(err);
-        res.json({ ok: false, error: "فشل تحليل الملف" });
+        console.error('File Upload Error:', err.message);
+        res.status(500).json({ ok: false, error: 'فشل تحليل الملف' });
+    } finally {
+        try {
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch {}
     }
 });
+
 // =============================
-// AUTO CLEANUP
+// CHAT ROUTE
+// =============================
+app.post('/chat', async (req, res) => {
+    const {
+        message,
+        history = [],
+        visionContext = null
+    } = req.body;
+
+    try {
+        const reply = await getChatResponse(
+            message,
+            Array.isArray(history) ? history : [],
+            visionContext
+        );
+
+        res.json({ ok: true, reply });
+    } catch (err) {
+        console.error('Chat Route Error:', err.message);
+        res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+// =============================
+// SAFE AUTO CLEANUP (ONLY TEMP FILES)
 // =============================
 const MAX_AGE_HOURS = 6;
 
@@ -155,11 +175,12 @@ setInterval(() => {
         if (err) return;
 
         files.forEach(file => {
+            // حماية ملفات الصوت الأساسية (listening.mp3, welcome-first.mp3, ...)
+            if (!file.startsWith('speech-') && !file.startsWith('tmp-')) return;
+
             const filePath = path.join(UPLOADS_DIR, file);
-
-            fs.stat(filePath, (err, stat) => {
-                if (err) return;
-
+            fs.stat(filePath, (statErr, stat) => {
+                if (statErr) return;
                 const age = (now - stat.mtimeMs) / (1000 * 60 * 60);
                 if (age > MAX_AGE_HOURS) {
                     fs.unlink(filePath, () => {});
@@ -168,37 +189,9 @@ setInterval(() => {
         });
     });
 }, 30 * 60 * 1000);
+
 // =============================
-// CHAT ROUTE
-// =============================
-const { getChatResponse } = require('./services/aiService');
-
-app.post("/chat", async (req, res) => {
-
-    const {
-        message,
-        history = [],
-        visionContext = null
-    } = req.body;
-
-    try {
-
-        const reply = await getChatResponse(
-            message,
-            Array.isArray(history) ? history : [],
-            visionContext
-        );
-
-        res.json({ ok: true, reply });
-
-    } catch (err) {
-        console.error("Chat Route Error:", err);
-        res.status(500).json({
-            ok: false,
-            error: err.message
-        });
-    }
-});
+// START SERVER
 // =============================
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ Basira Server running → http://localhost:${PORT}`);
