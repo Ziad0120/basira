@@ -146,14 +146,16 @@ app.post('/chat', async (req, res) => {
     const {
         message,
         history = [],
-        visionContext = null
+        visionContext = null,
+        mode = 'vision'
     } = req.body;
 
     try {
         const reply = await getChatResponse(
             message,
             Array.isArray(history) ? history : [],
-            visionContext
+            visionContext,
+            mode
         );
 
         res.json({ ok: true, reply });
@@ -175,7 +177,6 @@ setInterval(() => {
         if (err) return;
 
         files.forEach(file => {
-            // حماية ملفات الصوت الأساسية (listening.mp3, welcome-first.mp3, ...)
             if (!file.startsWith('speech-') && !file.startsWith('tmp-')) return;
 
             const filePath = path.join(UPLOADS_DIR, file);
