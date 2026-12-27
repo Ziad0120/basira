@@ -38,10 +38,11 @@ html, body {
 }
 
 /* =========================================
-   GATE SCREEN
+   GATE SCREEN (يمين كفيف - شمال بصير دائماً)
 ========================================= */
 .gate {
     display: flex;
+    flex-direction: row;
     width: 100vw;
     height: 100vh;
     overflow: hidden;
@@ -51,7 +52,9 @@ html, body {
 
 .split-side {
     flex: 1;
+    min-width: 0;
     height: 100vh;
+    padding: 16px;
     transition: flex var(--transition-smooth);
     cursor: pointer;
     position: relative;
@@ -70,7 +73,7 @@ html, body {
 }
 
 .split-side.expand-x { flex: 100; }
-.split-side.hide-side { flex: 0; overflow: hidden; }
+.split-side.hide-side { flex: 0; padding: 0; border: none; overflow: hidden; }
 
 .content-box {
     display: flex;
@@ -78,7 +81,9 @@ html, body {
     align-items: center;
     justify-content: center;
     text-align: center;
-    width: 280px;
+    width: 100%;
+    max-width: 260px;
+    padding: 0 8px;
     transition: all var(--transition-smooth);
     pointer-events: none;
 }
@@ -94,8 +99,8 @@ html, body {
     transform: translate(-50%, -115%);
 }
 
-.split-side h2 { margin-top: 16px; font-size: 1.6rem; }
-.split-side span { margin-top: 8px; opacity: 0.75; font-size: 0.95rem; }
+.split-side h2 { margin-top: 16px; font-size: 1.55rem; }
+.split-side span { margin-top: 8px; opacity: 0.75; font-size: 0.95rem; line-height: 1.5; }
 
 .icon-circle {
     width: 95px;
@@ -607,6 +612,7 @@ html, body {
 }
 
 .mic-circle:hover { transform: scale(1.06); }
+.mic-circle:active { transform: scale(0.95); }
 
 .exit-blind {
     position: fixed;
@@ -652,21 +658,26 @@ body.color-blind .send-btn-neo {
 }
 
 /* =========================================
-   MOBILE RESPONSIVE
+   MOBILE RESPONSIVE (يبقى يمين/شمال بوضوح)
 ========================================= */
 @media (max-width: 640px) {
-    .gate {
-        flex-direction: column;
-    }
-
     .split-side {
-        width: 100vw;
-        height: 50vh;
+        padding: 10px;
     }
 
-    .blind-side {
-        border-left: none;
-        border-bottom: 1px solid var(--border);
+    .icon-circle {
+        width: 72px;
+        height: 72px;
+        font-size: 26px;
+    }
+
+    .split-side h2 {
+        margin-top: 12px;
+        font-size: 1.2rem;
+    }
+
+    .split-side span {
+        font-size: 0.8rem;
     }
 
     .msg {
