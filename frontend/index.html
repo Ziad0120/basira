@@ -18,7 +18,7 @@
     <!-- SweetAlert -->
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 
-    <!-- Puter (Vision) -->
+    <!-- Puter (Vision Eyes Only) -->
     <script src="https://js.puter.com/v2/"></script>
 
     <!-- Styles -->
@@ -30,10 +30,10 @@
 <!-- ================= VIDEO ================= -->
 <video id="video-feed" autoplay playsinline muted class="hidden"></video>
 
-<!-- ================= GATE ================= -->
+<!-- ================= GATE (يمين كفيف - شمال بصير) ================= -->
 <section id="gate-scr" class="gate">
 
-    <!-- Blind -->
+    <!-- Right side in RTL: Blind -->
     <div class="split-side blind-side" onclick="app.initBlind()">
         <div class="content-box">
             <div class="icon-circle">
@@ -44,7 +44,7 @@
         </div>
     </div>
 
-    <!-- Vision -->
+    <!-- Left side in RTL: Vision -->
     <div class="split-side vision-side" onclick="app.showVisionOptionsAnimated()">
         <div class="content-box">
             <div class="icon-circle">
@@ -176,7 +176,10 @@
         <div class="bar"></div>
     </div>
 
-    <div class="mic-circle" onclick="app.startRecording()">
+    <div class="mic-circle"
+         onclick="app.handleMicTap()"
+         role="button"
+         aria-label="اضغط للتحدث أو لمقاطعة الرد">
         <i class="fas fa-microphone"></i>
     </div>
 
