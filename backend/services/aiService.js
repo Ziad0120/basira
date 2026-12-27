@@ -59,7 +59,7 @@ async function transcribeAudio(filePath) {
 }
 
 /* =======================================================
-   CHAT ENGINE - GROQ (CONCISE FOR SIGHTED & ULTRA-SHORT FOR BLIND)
+   CHAT ENGINE - GROQ (TEXT)
 ======================================================= */
 async function getChatResponse(message, history = [], visionContext = null, mode = 'vision') {
     try {
@@ -78,10 +78,9 @@ async function getChatResponse(message, history = [], visionContext = null, mode
 أنت "بصيرة"، مساعد صوتي ذكي للمكفوفين ولديك إمكانية فتح الكاميرا ووصف ما أمام المستخدم.
 قواعد صارمة جداً:
 - ردك سيُقرأ بالصوت، فاجعله مختصراً جداً: جملة أو جملتين فقط (حوالي 15 إلى 35 كلمة كحد أقصى)، إلا إذا طلب المستخدم صراحةً التفصيل.
-- ادخل في الإجابة مباشرة بدون مقدمات أو حشو أو "بالطبع" أو أسئلة ختامية طويلة.
+- ادخل في الإجابة مباشرة بدون مقدمات أو حشو أو أسئلة ختامية طويلة.
 - ممنوع تماماً الجداول، القوائم النقطية، العناوين، النجوم (*)، الرموز، أو الإيموجي.
-- إذا وُجدت بيانات من الكاميرا، فالكاميرا فُتحت بالفعل والتُقطت الصورة بنجاح؛ ممنوع تماماً قول إنك لا تستطيع فتح الكاميرا أو رؤية الصور. قل أهم شيء فقط (الشيء الرئيسي، مكانه، وأي خطر حقيقي إن وُجد فقط — لا تذكر الانعكاسات أو تفاصيل تافهة).
-- إذا سألك المستخدم هل تستطيع فتح الكاميرا، قل نعم فقط قولي افتح الكاميرا.
+- إذا سألك المستخدم هل تستطيع فتح الكاميرا، قل نعم فقط قل افتح الكاميرا.
 `.trim()
             : `
 أنت "بصيرة"، مساعد ذكي عربي.
@@ -89,7 +88,6 @@ async function getChatResponse(message, history = [], visionContext = null, mode
 - كن مختصراً ومباشراً: أجب في فقرة قصيرة أو 3 إلى 4 نقاط قصيرة كحد أقصى، إلا إذا طلب المستخدم شرحاً مفصلاً أو جدولاً أو كوداً.
 - ممنوع الحشو والمقدمات الطويلة والخواتيم المكررة والجداول غير المطلوبة.
 - إذا سُئلت عن أحداث أحدث من معرفتك، وضّح ذلك في جملة واحدة مباشرة وقدّم بديلاً مختصراً جداً.
-- إذا وُجدت بيانات صورة أو ملف مرفق، أجب مباشرة وباختصار ولا تقل أبداً إنك لا تستطيع رؤية الصور.
 `.trim();
 
         const optimizedHistory = optimizeHistory(history, isBlind ? 8 : 12);
@@ -98,7 +96,7 @@ async function getChatResponse(message, history = [], visionContext = null, mode
         if (visionContext) {
             messages.push({
                 role: 'system',
-                content: `الكاميرا أو محلل الصور التقط المشهد بنجاح بالفعل. ممنوع تماماً قول أنك لا تستطيع فتح الكاميرا أو رؤية الصور. هذه بيانات ما في الصورة (لخّصها للمستخدم مباشرة بدون نسخها حرفياً):\n${String(visionContext).slice(0, 1500)}`
+                content: `وصف آخر صورة التقطتها الكاميرا (استخدمه للإجابة باختصار عن أسئلة المتابعة):\n${String(visionContext).slice(0, 1500)}`
             });
         }
 
@@ -124,6 +122,84 @@ async function getChatResponse(message, history = [], visionContext = null, mode
         console.error('❌ Groq Error:', error?.error || error.message);
         return 'حدث خطأ أثناء معالجة الرد. تأكد من صلاحية مفتاح Groq وحاول مجدداً.';
     }
+}
+
+/* =======================================================
+   VISION ENGINE - GROQ DIRECT (QWEN 3.8 27B - NO PUTER)
+======================================================= */
+async function analyzeImage(imageData, question = '', history = [], mode = 'vision') {
+    if (!process.env.GROQ_API_KEY) {
+        throw new Error('Missing GROQ_API_KEY');
+    }
+
+    if (typeof imageData !== 'string' || !imageData.startsWith('data:image/')) {
+        throw new Error('Invalid image data URL');
+    }
+
+    const isBlind = mode === 'blind';
+    const visionModel = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
+
+    const systemPrompt = isBlind
+        ? `
+أنت "بصيرة"، مساعد صوتي ذكي للمكفوفين.
+صف الصورة للمستخدم الكفيف باختصار شديد وباللغة العربية:
+- جملة أو جملتين فقط (15 إلى 35 كلمة كحد أقصى).
+- اذكر الشيء الرئيسي، مكانه/اتجاهه، وأي خطر حقيقي فقط إن وُجد.
+- ممنوع المقدمات أو ذكر الانعكاسات أو الإضاءة أو الرموز أو القوائم أو الإيموجي.
+`.trim()
+        : `
+أنت "بصيرة"، مساعد ذكي عربي.
+أجب عن سؤال المستخدم حول الصورة باختصار ووضوح باللغة العربية بدون حشو أو مقدمات طويلة.
+`.trim();
+
+    const safeQuestion =
+        String(question || '').trim().slice(0, 1000) ||
+        (isBlind ? 'إيش موجود قدامي باختصار؟' : 'إيش موجود في الصورة؟');
+
+    const optimizedHistory = optimizeHistory(history, isBlind ? 4 : 6);
+
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+            Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+            model: visionModel,
+            messages: [
+                { role: 'system', content: systemPrompt },
+                ...optimizedHistory,
+                {
+                    role: 'user',
+                    content: [
+                        { type: 'text', text: safeQuestion },
+                        {
+                            type: 'image_url',
+                            image_url: { url: imageData }
+                        }
+                    ]
+                }
+            ],
+            reasoning_effort: 'none',
+            temperature: isBlind ? 0.4 : 0.7,
+            max_tokens: 512
+        }),
+        signal: AbortSignal.timeout(25000)
+    });
+
+    if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        console.error(`❌ Groq Vision Error (${visionModel} - ${res.status}):`, errBody);
+        throw new Error(`Groq Vision ${res.status}: ${errBody}`);
+    }
+
+    const data = await res.json();
+    const rawContent = data?.choices?.[0]?.message?.content || '';
+    const cleanReply = String(rawContent)
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+
+    return cleanReply || 'لم أستطع وصف الصورة، حاول مرة أخرى.';
 }
 
 /* =======================================================
@@ -294,5 +370,6 @@ async function generateSpeech(text) {
 module.exports = {
     transcribeAudio,
     getChatResponse,
+    analyzeImage,
     generateSpeech
 };
